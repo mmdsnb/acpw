@@ -1,0 +1,357 @@
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import shlex
+import sys
+import time
+from pathlib import Path
+from typing import Any, cast
+
+from acp import run_agent
+from acp.interfaces import Agent
+
+from acpw import __version__
+from acpw.check import check_command
+from acpw.config import Backend, config_path, load_backends, save_backends
+from acpw.log import log
+from acpw.proxy import ProxyAgent
+from acpw.store import Store, default_home
+
+MAIN_EXAMPLES = """\
+examples:
+  acpw backend add opencode opencode acp     # register a backend (name + command)
+  acpw check opencode                        # verify it speaks ACP
+  acpw acp                                   # run the proxy over stdio
+  acpw http --port 8000                      # or over Streamable HTTP
+  acpw clean --days 30                       # delete exited sessions older than 30 days
+"""
+
+BACKEND_EXAMPLES = """\
+examples:
+  acpw backend add opencode opencode acp     # name + command, passed through as-is
+  acpw backend add qoder qoder --acp
+  acpw backend add "opencode acp"            # name derived from the executable
+  acpw backend list
+  acpw backend remove qoder
+"""
+
+ADD_EXAMPLES = """\
+examples:
+  acpw backend add opencode opencode acp
+  acpw backend add qoder qoder --acp
+  acpw backend add "opencode acp"            # derive the name from the executable
+"""
+
+CHECK_EXAMPLES = """\
+examples:
+  acpw check opencode                        # a configured backend, by name
+  acpw check opencode acp                    # a raw command, args passed through as-is
+  acpw check qoder --acp                     # backend flags pass through untouched
+  acpw check --cwd /repo qoder --acp         # check options must come before the command
+"""
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="acpw",
+        description="ACP session-keeping proxy",
+        epilog=MAIN_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version", version=f"acpw {__version__}")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    acp = sub.add_parser("acp", help="run as an ACP agent over stdio, proxying to a backend")
+    acp.add_argument("--backend", default=None, help="backend for this run (default: last used)")
+    acp.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
+    http = sub.add_parser("http", help="serve as an ACP agent over Streamable HTTP")
+    http.add_argument("--host", default="127.0.0.1")
+    http.add_argument("--port", type=int, default=8000)
+    http.add_argument("--backend", default=None, help="backend for this run (default: last used)")
+    http.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
+    be = sub.add_parser(
+        "backend",
+        help="manage backend configuration",
+        epilog=BACKEND_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    bsub = be.add_subparsers(dest="action", required=True)
+    bsub.add_parser("list", help="list backends")
+    badd = bsub.add_parser(
+        "add",
+        help="add or update a backend",
+        epilog=ADD_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    badd.add_argument(
+        "rest",
+        nargs=argparse.REMAINDER,
+        metavar="NAME [COMMAND [ARGS...]]",
+        help="backend name followed by its launch command (passed through as-is); "
+        "a single quoted command string derives the name from the executable",
+    )
+    brm = bsub.add_parser("remove", help="remove a backend")
+    brm.add_argument("name")
+
+    status = sub.add_parser("status", help="show active sessions")
+    status.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
+    clean = sub.add_parser("clean", help="delete exited sessions older than N days")
+    clean.add_argument("--days", type=int, default=30, help="age threshold in days (default: 30)")
+    clean.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
+    check = sub.add_parser(
+        "check",
+        help="check whether a command can serve as an ACP backend",
+        epilog=CHECK_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    check.add_argument(
+        "target",
+        nargs=argparse.REMAINDER,
+        metavar="TARGET",
+        help="configured backend name, or a launch command with arguments; "
+        "check's own options (--cwd) must come before it",
+    )
+    check.add_argument("--cwd", default=".", help="working directory for the probe session (default: current dir)")
+
+    args = parser.parse_args(argv)
+    if args.command == "acp":
+        return _acp(args.backend, args.home)
+    if args.command == "http":
+        return _http(args)
+    if args.command == "backend":
+        return _backend(args)
+    if args.command == "check":
+        return _check(args)
+    if args.command == "clean":
+        return _clean(args)
+    return _status(args.home)
+
+
+def _db_path(home: str | None) -> Path:
+    return (Path(home) if home else default_home()) / "acpw.db"
+
+
+def _acp(explicit: str | None, home: str | None) -> int:
+    if os.environ.get("ACPW_DEBUG"):
+        logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)
+    store = Store(_db_path(home))
+    backends = load_backends(config_path())
+    backend = _pick_backend(backends, explicit, store.get_setting("last_backend"))
+    store.set_setting("last_backend", backend.name)
+    log(f"acp start: backend {backend.name}: {' '.join(backend.cmd)}")
+    agent = ProxyAgent(backends, store, backend_name=backend.name, unstable=True)
+
+    async def run() -> None:
+        try:
+            await run_agent(cast(Agent, agent), use_unstable_protocol=True)
+        finally:
+            await agent.shutdown()
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        return 130
+    except Exception as exc:
+        sys.stderr.write(f"[acpw] fatal: {exc!r}\n")
+        return 1
+    return 0
+
+
+def _http(args: argparse.Namespace) -> int:
+    import uvicorn
+    from acp.http.asgi import create_asgi_app
+
+    if os.environ.get("ACPW_DEBUG"):
+        logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)
+    meta = Store(_db_path(args.home))
+    backends = load_backends(config_path())
+    backend = _pick_backend(backends, args.backend, meta.get_setting("last_backend"))
+    meta.set_setting("last_backend", backend.name)
+    meta.close()
+    log(f"http start: backend {backend.name}: {' '.join(backend.cmd)} on {args.host}:{args.port}")
+
+    agents: list[ProxyAgent] = []
+
+    def factory(_conn: Any) -> Agent:
+        agent = ProxyAgent(backends, Store(_db_path(args.home)), backend_name=backend.name)
+        agents.append(agent)
+        return cast(Agent, agent)
+
+    app = create_asgi_app(factory)
+    try:
+        uvicorn.run(app, host=args.host, port=args.port, log_level="info")
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for agent in agents:
+            try:
+                asyncio.run(agent.shutdown())
+            except Exception as exc:  # 关闭阶段尽力而为，不让残留进程阻塞退出
+                log(f"shutdown failed: {exc!r}")
+    return 0
+
+
+def _pick_backend(backends: list[Backend], explicit: str | None, last: str | None) -> Backend:
+    if not backends:
+        raise SystemExit("no backends configured. Run: acpw backend add <name> <command...>")
+    names = [b.name for b in backends]
+    want = explicit or last
+    if want:
+        for b in backends:
+            if b.name == want:
+                return b
+        if explicit:
+            raise SystemExit(f"unknown backend {explicit}. Available: {', '.join(names)}")
+    return backends[0]
+
+
+def _parse_backend_args(rest: list[str]) -> tuple[str, list[str]]:
+    if rest[:1] == ["--"]:
+        rest = rest[1:]
+    if not rest:
+        raise SystemExit(
+            "usage: acpw backend add NAME COMMAND [ARGS...]\n       e.g. acpw backend add opencode opencode acp"
+        )
+    if len(rest) > 1:
+        return rest[0], rest[1:]
+    cmd = shlex.split(rest[0])
+    if not cmd:
+        raise SystemExit("backend command is empty")
+    return Path(cmd[0]).name, cmd
+
+
+def _resolve_target(tokens: list[str]) -> list[str]:
+    if len(tokens) == 1:
+        token = tokens[0]
+        for backend in load_backends(config_path()):
+            if backend.name == token:
+                return backend.cmd
+        cmd = shlex.split(token)
+        if not cmd:
+            raise SystemExit("backend command is empty")
+        return cmd
+    return tokens
+
+
+def _check(args: argparse.Namespace) -> int:
+    tokens = args.target
+    if tokens[:1] == ["--"]:
+        tokens = tokens[1:]
+    if not tokens:
+        raise SystemExit("usage: acpw check TARGET [ARGS...]")
+    cmd = _resolve_target(tokens)
+    report = asyncio.run(check_command(cmd, cwd=args.cwd))
+    if report.agent:
+        print(f"✓ handshake: {report.agent}, protocol v{report.protocol_version}")
+    if report.session_id:
+        print(f"✓ session/new: {report.session_id}")
+        if report.has_model_option:
+            print(f"✓ model picker: {report.model_count} models")
+        else:
+            print("- model picker: no category=model option; model switching unavailable (single backend still works)")
+        if report.can_delete:
+            print("✓ session/delete: supported (probe session removed)")
+        else:
+            print("- session/delete: unsupported (probe session may linger; harmless)")
+    if report.ok:
+        print("verdict: usable as an ACP backend")
+        return 0
+    print(f"✗ error: {report.error}")
+    if report.kind == "protocol":
+        print('  hint: a backend must speak ACP on stdin/stdout, e.g. "opencode acp"')
+    elif report.kind == "timeout":
+        print("  hint: the command started but never answered the ACP handshake; is it really an ACP agent?")
+    print("verdict: not usable as an ACP backend")
+    return 1
+
+
+def _backend(args: argparse.Namespace) -> int:
+    path = config_path()
+    backends = load_backends(path)
+    if args.action == "list":
+        last = Store(_db_path(None)).get_setting("last_backend")
+        if not backends:
+            print(f"(empty) config: {path}")
+            return 0
+        width = max(len(b.name) for b in backends)
+        print(f"{'name':<{width}}  command")
+        for b in backends:
+            mark = "  (last used)" if b.name == last else ""
+            print(f"{b.name:<{width}}  {' '.join(b.cmd)}{mark}")
+        return 0
+    if args.action == "add":
+        name, cmd = _parse_backend_args(args.rest)
+        if "/" in name:
+            raise SystemExit('backend name must not contain "/" (it separates backend and model)')
+        entry = Backend(name, cmd)
+        for i, b in enumerate(backends):
+            if b.name == name:
+                backends[i] = entry
+                break
+        else:
+            backends.append(entry)
+        save_backends(path, backends)
+        print(f"saved backend {name} -> {path}")
+        return 0
+    # remove
+    kept = [b for b in backends if b.name != args.name]
+    if len(kept) == len(backends):
+        raise SystemExit(f"no backend named {args.name}")
+    save_backends(path, kept)
+    print(f"removed backend {args.name}")
+    return 0
+
+
+def _status(home: str | None) -> int:
+    db = _db_path(home)
+    store = Store(db)
+    rows = store.activity()
+    if not rows:
+        print(f"no active sessions in {db}")
+        print("sessions appear here once a client connects through `acpw acp`")
+        return 0
+    print(f"{'session':<12} {'backend':<14} {'state':<6} {'last seen':<20} title")
+    for vsid, backend, pid, ts, title in rows:
+        state = "alive" if _alive(pid) else "exited"
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+        label = _preview(title or store.first_user_text(vsid) or "-")
+        print(f"{vsid:<12} {backend:<14} {state:<6} {stamp:<20} {label}")
+    return 0
+
+
+def _preview(text: str, limit: int = 48) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _clean(args: argparse.Namespace) -> int:
+    if args.days < 0:
+        raise SystemExit("--days must be >= 0")
+    store = Store(_db_path(args.home))
+    cutoff = time.time() - args.days * 86400
+    gone = [vsid for vsid, _backend, pid, ts, _title in store.activity() if ts < cutoff and not _alive(pid)]
+    if gone:
+        store.purge(gone)
+        note = "" if store.vacuum() else " (vacuum skipped: database busy)"
+        print(f"removed {len(gone)} exited session(s) inactive for more than {args.days} day(s){note}")
+    else:
+        print(f"nothing to clean: no exited sessions older than {args.days} day(s)")
+    store.close()
+    return 0
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
