@@ -18,6 +18,7 @@
 
 ```bash
 uv tool install acpw        # 或 pipx install acpw / pip install acpw
+uv tool install git+https://github.com/mmdsnb/acpw   # 从 GitHub 源码安装（跟踪 main，需 git）
 
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp

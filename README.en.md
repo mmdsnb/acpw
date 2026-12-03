@@ -18,6 +18,7 @@ Requires Python >= 3.11.
 
 ```bash
 uv tool install acpw        # or: pipx install acpw / pip install acpw
+uv tool install git+https://github.com/mmdsnb/acpw   # install from GitHub source (tracks main; needs git)
 
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
