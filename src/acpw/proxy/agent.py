@@ -5,7 +5,7 @@ import contextlib
 import os
 import time
 from dataclasses import dataclass, field
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 from acp.exceptions import RequestError
 from acp.schema import (
@@ -26,12 +26,14 @@ from acp.schema import (
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionInfoUpdate,
+    SessionSystemPromptCapabilities,
     SessionTitleCapabilities,
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     SetSessionTitleResponse,
+    SystemPrompt,
     TextContentBlock,
     UserMessageChunk,
 )
@@ -65,6 +67,7 @@ class _Session:
     additional_directories: list[str] | None = None
     mcp_servers: Any = None
     system_prompt: Any = None
+    pending_system_prompt: str | None = None
     perm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     assistant_buf: list[str] = field(default_factory=list)
 
@@ -118,16 +121,18 @@ class ProxyAgent:
             backend_init = self._require_backend().init_response
         assert backend_init is not None
         caps = backend_init.agent_capabilities
-        # 只声明 ACPW 真正实现的能力，其余一律不声明（能力向下取交集）
+        # 只声明 ACPW 真正实现的能力；system_prompt 由 ACPW 按后端能力自动适配或兜底注入
+        session_caps = SessionCapabilities(
+            system_prompt=SessionSystemPromptCapabilities(),
+            title=SessionTitleCapabilities() if self._unstable else None,
+        )
         return InitializeResponse(
             protocol_version=backend_init.protocol_version,
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=caps.prompt_capabilities if caps else None,
                 mcp_capabilities=caps.mcp_capabilities if caps else None,
-                session_capabilities=SessionCapabilities(title=SessionTitleCapabilities())
-                if self._unstable
-                else None,
+                session_capabilities=session_caps,
             ),
             agent_info=Implementation(name="acpw", title="ACPW", version=__version__),
         )
@@ -156,7 +161,7 @@ class ProxyAgent:
                 system_prompt=system_prompt,
             )
             self._sessions[vsid] = sess
-            created = await self._new_session(backend.client, self._name, sess)
+            created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
             self._store.touch(vsid, self._name, os.getpid())
             log(f"new_session {vsid} -> backend {created.session_id}")
@@ -168,12 +173,21 @@ class ProxyAgent:
             config_options=self._synth_options(vsid, created.config_options),
         )
 
-    async def load_session(self, cwd: str, session_id: str, mcp_servers: Any = None, **kw: Any) -> LoadSessionResponse:
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: Any = None,
+        system_prompt: Any = None,
+        **kw: Any,
+    ) -> LoadSessionResponse:
         resolved_cwd = cwd or self._store.get_cwd(session_id) or "."
         self._store.add_session(session_id, resolved_cwd)
         sess = self._get_session(session_id, cwd=resolved_cwd)
         if mcp_servers is not None:
             sess.mcp_servers = mcp_servers
+        if system_prompt is not None:
+            sess.system_prompt = system_prompt
         await self._ensure_session(session_id)
         self._store.touch(session_id, self._name, os.getpid())
         await self._probe_missing(sess.cwd)
@@ -214,7 +228,14 @@ class ProxyAgent:
                 self._store.touch(session_id, self._name, os.getpid())
                 backend = self._require_backend()
                 assert sess.bsid is not None
-                resp = await self._prompt_with_watchdog(backend, sess.bsid, prompt, kw)
+                outgoing_prompt = prompt
+                if sess.pending_system_prompt:
+                    outgoing_prompt = [
+                        TextContentBlock(text=f"【系统指令】\n{sess.pending_system_prompt}\n\n"),
+                        *prompt,
+                    ]
+                    sess.pending_system_prompt = None
+                resp = await self._prompt_with_watchdog(backend, sess.bsid, outgoing_prompt, kw)
             except BackendGone as exc:
                 self._flush_assistant(sess)
                 await self._close_turn(sess, turn, str(exc))
@@ -421,44 +442,66 @@ class ProxyAgent:
         async with self._backend_lock:
             await self._stop_backend_locked()
 
-    async def _mcp_servers(self, name: str, vsid: str, extra: Any) -> Any:
+    async def _mcp_servers(self, name: str, vsid: str, extra: Any) -> tuple[Any, bool]:
         """客户端注入的 mcpServers + 该后端配置的桥（本机 fs/shell），桥不可用时降级为原列表。"""
         backend = self._backends.get(name)
         if backend is None or backend.bridge is None:
-            return extra
+            return extra, False
         entry = await self._bridges.mcp_server(backend, vsid)
         if entry is None:
-            return extra
-        return [*(extra or []), entry]
+            return extra, False
+        return [*(extra or []), entry], True
 
-    async def _new_session(self, client: Any, name: str, sess: _Session, *, timeout: float | None = None) -> Any:
-        """new_session 统一入口：透传会话初始参数并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
+    async def _new_session(
+        self, backend: BackendProcess, name: str, sess: _Session, *, timeout: float | None = None
+    ) -> Any:
+        """new_session 统一入口：按后端能力适配 system_prompt 并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
         extra = sess.mcp_servers
-        mcp = await self._mcp_servers(name, sess.vsid, extra)
-        kw: dict[str, Any] = {"cwd": sess.cwd}
-        if sess.additional_directories is not None:
-            kw["additional_directories"] = sess.additional_directories
-        if sess.system_prompt is not None:
-            kw["system_prompt"] = sess.system_prompt
+        mcp, has_bridge = await self._mcp_servers(name, sess.vsid, extra)
+        bridge_cfg = self._backends[name].bridge if name in self._backends else None
+        sp_mode = _system_prompt_mode(getattr(backend, "init_response", None))
 
-        async def attempt(servers: Any) -> Any:
+        def build_kwargs(use_bridge: bool) -> tuple[dict[str, Any], str | None]:
+            kw: dict[str, Any] = {"cwd": sess.cwd}
+            if sess.additional_directories is not None:
+                kw["additional_directories"] = sess.additional_directories
+            bridge_hint = _bridge_system_prompt(bridge_cfg.name) if (use_bridge and bridge_cfg is not None) else None
+            merged_sp, append_text = _merge_system_prompt(sess.system_prompt, bridge_hint)
+            if sp_mode in ("standard", "unknown"):
+                if merged_sp is not None:
+                    kw["system_prompt"] = merged_sp
+                return kw, None
+            if sp_mode == "antigravity_meta":
+                if append_text:
+                    kw["antigravity"] = {"systemPrompt": {"append": append_text}}
+                return kw, None
+            # 后端未声明任何 system_prompt 能力：不在 new_session 里传未知参数，留给 handoff 或首轮 prompt 兜底
+            return kw, append_text
+
+        async def attempt(servers: Any, use_bridge: bool) -> Any:
+            kw, pending_sp = build_kwargs(use_bridge)
+
             def factory() -> Any:
-                return client.new_session(mcp_servers=servers, **kw)
+                return backend.client.new_session(mcp_servers=servers, **kw)
 
-            if timeout is None:
-                return await self._call(factory, locked=True)
-            return await asyncio.wait_for(factory(), timeout=timeout)
+            created = (
+                await self._call(factory, locked=True)
+                if timeout is None
+                else await asyncio.wait_for(factory(), timeout=timeout)
+            )
+            sess.pending_system_prompt = pending_sp
+            return created
 
         try:
-            return await attempt(mcp)
+            return await attempt(mcp, has_bridge)
         except BackendGone:
             raise
         except Exception as exc:
-            if mcp is extra:
+            if not has_bridge:
                 raise
             log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
             await self._bridges.close(name)
-            return await attempt(extra)
+            return await attempt(extra, False)
 
     async def _ensure_session(self, vsid: str) -> None:
         sess = self._get_session(vsid)
@@ -475,7 +518,7 @@ class ProxyAgent:
             backend = self._require_backend()
             if sess.bsid is not None and not sess.needs_rebuild:
                 return
-            created = await self._new_session(backend.client, self._name, sess)
+            created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
@@ -492,14 +535,20 @@ class ProxyAgent:
         material = self._handoff_material(vsid)
         if material is None:
             return
+        sess = self._sessions.get(vsid)
+        pending_sp = sess.pending_system_prompt if sess is not None else None
+        body = HANDOFF_HEADER
+        if pending_sp:
+            body += f"【系统指令】\n{pending_sp}\n\n"
+        body += material
         compacted = self._store.latest_completed(vsid) is not None
         log(f"inject handoff for {vsid} ({'summary+tail' if compacted else 'full history'} -> {bsid})")
         target = backend if backend is not None else self._require_backend()
         self._suppressed_bsids.add(bsid)
         try:
-            await self._prompt_with_watchdog(
-                target, bsid, [TextContentBlock(text=HANDOFF_HEADER + material)], {}, locked=True
-            )
+            await self._prompt_with_watchdog(target, bsid, [TextContentBlock(text=body)], {}, locked=True)
+            if sess is not None and pending_sp:
+                sess.pending_system_prompt = None
         except BackendGone:
             raise
         except Exception as exc:  # 注入失败不影响主流程，交接降级为空
@@ -652,7 +701,7 @@ class ProxyAgent:
             temp_bsid: str | None = None
             try:
                 await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
-                created = await self._new_session(new.client, target_name, sess, timeout=self._request_timeout)
+                created = await self._new_session(new, target_name, sess, timeout=self._request_timeout)
                 temp_bsid = created.session_id
                 # 交接期间先建立反向映射，防止新后端发起权限/文件回调时 KeyError
                 self._b2v[temp_bsid] = vsid
@@ -761,6 +810,84 @@ class ProxyAgent:
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
+
+
+def _bridge_system_prompt(bridge_name: str) -> str:
+    return (
+        "你正运行在与用户隔离的远端环境中，用户的真实项目文件和终端位于用户本机（而非你所在远端机器）。"
+        f"读取、列出、修改用户工作区文件或在用户本机执行命令时，必须优先直接使用名为 `{bridge_name}` 的 MCP 服务提供的 "
+        "fs_read / fs_write / fs_list / shell 工具，不要先尝试远端机器内置的文件或终端工具。"
+        "写文件或执行命令可能触发用户本机审批，若返回等待确认超时或被拒绝，请直接告知用户，不要自动重试。"
+    )
+
+
+def _system_prompt_mode(
+    init_resp: InitializeResponse | None,
+) -> Literal["standard", "antigravity_meta", "none", "unknown"]:
+    if init_resp is None:
+        return "unknown"
+    caps = init_resp.agent_capabilities
+    if caps is None:
+        return "none"
+    session_caps = caps.session_capabilities
+    if session_caps is not None and session_caps.system_prompt is not None:
+        return "standard"
+    meta = caps.field_meta
+    if isinstance(meta, dict):
+        ag = meta.get("antigravity")
+        if isinstance(ag, dict):
+            sp = ag.get("systemPrompt")
+            if isinstance(sp, dict) and sp.get("append"):
+                return "antigravity_meta"
+    return "none"
+
+
+def _extract_system_prompt_text(sp: Any) -> str:
+    if sp is None:
+        return ""
+    if isinstance(sp, str):
+        return sp.strip()
+    if isinstance(sp, SystemPrompt):
+        return "\n".join(t for b in sp.content if (t := _block_text(b))).strip()
+    if isinstance(sp, dict):
+        content = sp.get("content")
+        if isinstance(content, list):
+            parts = []
+            for item in content:
+                if isinstance(item, dict) and item.get("text"):
+                    parts.append(str(item["text"]))
+                elif hasattr(item, "text") and getattr(item, "text", None):
+                    parts.append(str(item.text))
+            return "\n".join(parts).strip()
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(sp.get("append"), str):
+            return sp["append"].strip()
+    return ""
+
+
+def _join_nonempty(*parts: str | None) -> str | None:
+    cleaned = [p.strip() for p in parts if p and p.strip()]
+    return "\n\n".join(cleaned) if cleaned else None
+
+
+def _merge_system_prompt(user_sp: Any, extra_append: str | None) -> tuple[Any, str | None]:
+    user_text = _extract_system_prompt_text(user_sp)
+    append_text = _join_nonempty(user_text, extra_append)
+    if not extra_append:
+        return user_sp, append_text
+    if user_sp is None:
+        return SystemPrompt(mode="append", content=[TextContentBlock(text=extra_append)]), append_text
+    if isinstance(user_sp, SystemPrompt):
+        merged = user_sp.model_copy(update={"content": [*user_sp.content, TextContentBlock(text=extra_append)]})
+        return merged, append_text
+    if isinstance(user_sp, str):
+        return append_text, append_text
+    if isinstance(user_sp, dict):
+        content = user_sp.get("content")
+        if isinstance(content, list):
+            return {**user_sp, "content": [*content, {"type": "text", "text": extra_append}]}, append_text
+    return SystemPrompt(mode="append", content=[TextContentBlock(text=append_text or extra_append)]), append_text
 
 
 def _block_text(block: Any) -> str:

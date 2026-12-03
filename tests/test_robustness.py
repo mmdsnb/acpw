@@ -8,19 +8,26 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from acp import PROTOCOL_VERSION
 from acp.exceptions import RequestError
 from acp.schema import (
+    AgentCapabilities,
     AgentMessageChunk,
+    HttpMcpServer,
+    InitializeResponse,
     NewSessionResponse,
     PromptResponse,
+    SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
+    SessionSystemPromptCapabilities,
     SetSessionConfigOptionResponse,
+    SystemPrompt,
     TextContentBlock,
 )
 
 from acpw.cli import _http_agent_factory
-from acpw.config import Backend
+from acpw.config import Backend, BridgeConfig
 from acpw.proxy.agent import ProxyAgent
 from acpw.store import Store
 
@@ -72,9 +79,12 @@ class _StubBackendClient:
 
 
 class _StubBackendProc:
-    def __init__(self, client: _StubBackendClient) -> None:
+    def __init__(
+        self, client: _StubBackendClient, *, init_response: InitializeResponse | None = None
+    ) -> None:
         self.client = client
         self.alive = True
+        self.init_response = init_response
         self.last_activity = time.monotonic()
 
     def touch(self) -> None:
@@ -257,3 +267,134 @@ def test_http_factory_shuts_down_agent_on_connection_close(tmp_path: Path) -> No
     assert conn.orig_closed is True
     assert len(active) == 0
     assert agent._closed is True  # type: ignore[attr-defined]
+
+
+def test_initialize_advertises_system_prompt_capability(tmp_path: Path) -> None:
+    """ACPW 向上游声明支持标准 system_prompt（append），不依赖单个后端是否原生支持。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("echo", [sys.executable, str(FIXTURES / "echo_agent.py")])], store)
+    agent.on_connect(_StubClient())
+
+    async def run() -> None:
+        resp = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        assert resp.agent_capabilities is not None
+        assert resp.agent_capabilities.session_capabilities is not None
+        assert resp.agent_capabilities.session_capabilities.system_prompt is not None
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_system_prompt_routed_to_antigravity_meta_and_merges_bridge_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """后端声明 _meta.antigravity.systemPrompt.append 时，翻译为私有 _meta 并自动合并 bridge 环境说明。"""
+    store = Store(tmp_path / "acpw.db")
+    backend_cfg = Backend("agy", ["ssh", "cai", "agy acp"], bridge=BridgeConfig(name="front", host="cai"))
+    agent = ProxyAgent([backend_cfg], store)
+    agent.on_connect(_StubClient())
+
+    async def fake_mcp_server(_backend: Backend, _vsid: str | None = None) -> HttpMcpServer:
+        return HttpMcpServer(name="front", url="http://127.0.0.1:9999/mcp/tok", headers=[])
+
+    monkeypatch.setattr(agent._bridges, "mcp_server", fake_mcp_server)
+
+    async def run() -> None:
+        backend_client = _StubBackendClient()
+        init_resp = InitializeResponse(
+            protocol_version=PROTOCOL_VERSION,
+            agent_capabilities=AgentCapabilities(
+                field_meta={"antigravity": {"tier": True, "systemPrompt": {"append": True}}}
+            ),
+        )
+        agent._backend = _StubBackendProc(backend_client, init_response=init_resp)  # type: ignore[assignment]
+        agent._seed_catalog("agy", [backend_client._model_select()])
+
+        user_sp = SystemPrompt(mode="append", content=[TextContentBlock(text="ALWAYS BE BRIEF")])
+        await agent.new_session(cwd=str(tmp_path), system_prompt=user_sp)
+
+        call = backend_client.new_session_calls[0]
+        assert "system_prompt" not in call
+        appended = call["antigravity"]["systemPrompt"]["append"]
+        assert "ALWAYS BE BRIEF" in appended
+        assert "`front`" in appended
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_system_prompt_standard_backend_receives_merged_system_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """后端声明标准 session_capabilities.system_prompt 时，以标准 SystemPrompt 透传并追加 bridge 提示。"""
+    store = Store(tmp_path / "acpw.db")
+    backend_cfg = Backend("std", ["ssh", "box", "std acp"], bridge=BridgeConfig(name="front", host="box"))
+    agent = ProxyAgent([backend_cfg], store)
+    agent.on_connect(_StubClient())
+
+    async def fake_mcp_server(_backend: Backend, _vsid: str | None = None) -> HttpMcpServer:
+        return HttpMcpServer(name="front", url="http://127.0.0.1:9999/mcp/tok", headers=[])
+
+    monkeypatch.setattr(agent._bridges, "mcp_server", fake_mcp_server)
+
+    async def run() -> None:
+        backend_client = _StubBackendClient()
+        init_resp = InitializeResponse(
+            protocol_version=PROTOCOL_VERSION,
+            agent_capabilities=AgentCapabilities(
+                session_capabilities=SessionCapabilities(system_prompt=SessionSystemPromptCapabilities())
+            ),
+        )
+        agent._backend = _StubBackendProc(backend_client, init_response=init_resp)  # type: ignore[assignment]
+        agent._seed_catalog("std", [backend_client._model_select()])
+
+        user_sp = SystemPrompt(mode="append", content=[TextContentBlock(text="USE CHINESE")])
+        await agent.new_session(cwd=str(tmp_path), system_prompt=user_sp)
+
+        call = backend_client.new_session_calls[0]
+        assert "antigravity" not in call
+        sp = call["system_prompt"]
+        assert isinstance(sp, SystemPrompt)
+        assert sp.mode == "append"
+        texts = [getattr(b, "text", "") for b in sp.content]
+        assert texts[0] == "USE CHINESE"
+        assert "`front`" in texts[1]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_system_prompt_fallback_for_unsupported_backend_does_not_pollute_store(tmp_path: Path) -> None:
+    """不支持任何 system_prompt 声明的后端：不在 new_session 传参，在首轮 prompt 兜底注入且不污染 DB。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("legacy", ["echo"])], store)
+    agent.on_connect(_StubClient())
+
+    async def run() -> None:
+        backend_client = _StubBackendClient()
+        init_resp = InitializeResponse(
+            protocol_version=PROTOCOL_VERSION,
+            agent_capabilities=AgentCapabilities(),
+        )
+        agent._backend = _StubBackendProc(backend_client, init_response=init_resp)  # type: ignore[assignment]
+        agent._seed_catalog("legacy", [backend_client._model_select()])
+
+        created = await agent.new_session(
+            cwd=str(tmp_path),
+            system_prompt=SystemPrompt(mode="append", content=[TextContentBlock(text="FALLBACK_RULE")]),
+        )
+        call = backend_client.new_session_calls[0]
+        assert "system_prompt" not in call
+        assert "antigravity" not in call
+
+        await agent.prompt(created.session_id, [TextContentBlock(text="hello")])
+        await agent.prompt(created.session_id, [TextContentBlock(text="second")])
+
+        # 仅首轮向后端携带系统指令，第二轮不再重复，且 DB 中只存原始用户消息
+        assert "FALLBACK_RULE" in backend_client.prompt_calls[0][1]
+        assert "hello" in backend_client.prompt_calls[0][1]
+        assert backend_client.prompt_calls[1][1] == "second"
+        assert store.history(created.session_id) == [("user", "hello"), ("user", "second")]
+        await agent.shutdown()
+
+    asyncio.run(run())
