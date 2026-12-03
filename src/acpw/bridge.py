@@ -70,8 +70,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "fs_write",
         "description": (
-            "把文本写入用户本机上的文件（可能触发客户端人工确认审批）。"
-            "用户要求修改其工作区文件时必须使用本工具。"
+            "把文本写入用户本机上的文件（可能触发客户端人工确认审批）。用户要求修改其工作区文件时必须使用本工具。"
         ),
         "inputSchema": {
             "type": "object",
@@ -527,6 +526,11 @@ class Bridge:
         self._tokens[token] = session_id
         return token
 
+    def revoke_session(self, session_id: str) -> None:
+        token = self._session_tokens.pop(session_id, None)
+        if token is not None:
+            self._tokens.pop(token, None)
+
     async def start_local_only(self) -> int:
         """仅启动本地异步 MCP HTTP 服务（无 SSH 隧道），便于测试与内网直连扩展。"""
         async with self._lock:
@@ -684,6 +688,10 @@ class BridgePool:
         if entry is None:
             log(f"bridge {bridge.name} for backend {backend.name} unavailable; continuing without it")
         return entry
+
+    def revoke_session(self, session_id: str) -> None:
+        for bridge in self._bridges.values():
+            bridge.revoke_session(session_id)
 
     async def close(self, name: str) -> None:
         bridge = self._bridges.pop(name, None)

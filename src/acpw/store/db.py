@@ -77,6 +77,8 @@ class Store:
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
         if "title" not in cols:
             self._db.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
+        if "mode" not in cols:
+            self._db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT")
         self._db.commit()
 
     def __enter__(self) -> Store:
@@ -240,6 +242,30 @@ class Store:
             )
         ]
 
+    def list_sessions(
+        self, cwd: str | None = None, *, limit: int = 50, offset: int = 0
+    ) -> tuple[list[tuple[str, str, str | None, float]], bool]:
+        """按最近活跃时间倒序列出虚拟会话，返回 (rows, has_more)。"""
+        params: list[Any] = []
+        where = ""
+        if cwd is not None:
+            where = " WHERE s.cwd = ?"
+            params.append(cwd)
+        params.extend([limit + 1, offset])
+        rows = self._db.execute(
+            "SELECT s.vsid, s.cwd, s.title, COALESCE(a.ts, s.created_at) AS updated_at"
+            " FROM sessions s LEFT JOIN activity a ON a.vsid = s.vsid"
+            f"{where}"
+            " ORDER BY updated_at DESC, s.created_at DESC, s.vsid DESC"
+            " LIMIT ? OFFSET ?",
+            params,
+        ).fetchall()
+        has_more = len(rows) > limit
+        items = [
+            (str(vsid), str(row_cwd), title, float(updated_at)) for vsid, row_cwd, title, updated_at in rows[:limit]
+        ]
+        return items, has_more
+
     def set_title(self, vsid: str, title: str) -> None:
         self._db.execute("UPDATE sessions SET title = ? WHERE vsid = ?", (title, vsid))
         self._db.commit()
@@ -247,6 +273,14 @@ class Store:
     def get_title(self, vsid: str) -> str | None:
         row = self._db.execute("SELECT title FROM sessions WHERE vsid = ?", (vsid,)).fetchone()
         return row[0] if row else None
+
+    def set_mode(self, vsid: str, mode_id: str | None) -> None:
+        self._db.execute("UPDATE sessions SET mode = ? WHERE vsid = ?", (mode_id, vsid))
+        self._db.commit()
+
+    def get_mode(self, vsid: str) -> str | None:
+        row = self._db.execute("SELECT mode FROM sessions WHERE vsid = ?", (vsid,)).fetchone()
+        return str(row[0]) if row and row[0] is not None else None
 
     def first_user_text(self, vsid: str) -> str | None:
         row = self._db.execute(

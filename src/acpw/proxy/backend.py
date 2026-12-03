@@ -6,11 +6,15 @@ from contextlib import AsyncExitStack
 from typing import TYPE_CHECKING, Any, cast
 
 from acp import spawn_agent_process
+from acp.exceptions import RequestError
 from acp.interfaces import Client
 from acp.schema import (
+    CreateElicitationResponse,
     CreateTerminalResponse,
+    DeniedOutcome,
     InitializeResponse,
     KillTerminalResponse,
+    MessageMcpResponse,
     ReadTextFileResponse,
     ReleaseTerminalResponse,
     RequestPermissionResponse,
@@ -53,7 +57,10 @@ class BackendProcess:
         self.conn, self.proc = await self._stack.enter_async_context(
             # SDK 默认只继承裁剪过的环境变量，后端需要完整环境（PATH、API key 等）
             spawn_agent_process(
-                lambda _c: cast(Client, BackendClient(self._proxy, self)), *self._cmd, env=dict(os.environ)
+                lambda _c: cast(Client, BackendClient(self._proxy, self)),
+                *self._cmd,
+                env=dict(os.environ),
+                use_unstable_protocol=self._proxy._unstable,
             )
         )
         self.init_response = await self.conn.initialize(**init_kwargs)
@@ -80,33 +87,46 @@ class BackendClient:
         self.conn = conn
 
     def _v(self, bsid: str) -> str:
-        return self.p._b2v[bsid]
+        vsid = self.p._b2v.get(bsid)
+        if vsid is None:
+            raise RequestError(-32000, f"unknown or closed session: {bsid}")
+        return vsid
 
-    async def session_update(self, session_id: str, update: Any, **kw: Any) -> None:
+    def _client(self) -> Any:
+        if self.p._client is None:
+            raise RequestError(-32000, "client not connected")
+        return self.p._client
+
+    def _touch(self) -> None:
         if self.owner is not None:
             self.owner.touch()
+
+    async def session_update(self, session_id: str, update: Any, **kw: Any) -> None:
+        self._touch()
         await self.p.forward_update(session_id, update)
 
     async def request_permission(
         self, session_id: str, tool_call: Any, options: Any, **kw: Any
     ) -> RequestPermissionResponse:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p.forward_permission(self._v(session_id), tool_call, options)
+        self._touch()
+        vsid = self.p._b2v.get(session_id)
+        if vsid is None:
+            return RequestPermissionResponse(outcome=DeniedOutcome())
+        return await self.p.forward_permission(vsid, tool_call, options)
 
     async def read_text_file(
         self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kw: Any
     ) -> ReadTextFileResponse:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.read_text_file(self._v(session_id), path, line=line, limit=limit, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().read_text_file(vsid, path, line=line, limit=limit, **kw)
 
     async def write_text_file(
         self, session_id: str, path: str, content: str, **kw: Any
     ) -> WriteTextFileResponse | None:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.write_text_file(self._v(session_id), path, content, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().write_text_file(vsid, path, content, **kw)
 
     async def create_terminal(
         self,
@@ -118,28 +138,79 @@ class BackendClient:
         output_byte_limit: int | None = None,
         **kw: Any,
     ) -> CreateTerminalResponse:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.create_terminal(
-            self._v(session_id), command, args=args, env=env, cwd=cwd, output_byte_limit=output_byte_limit, **kw
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().create_terminal(
+            vsid, command, args=args, env=env, cwd=cwd, output_byte_limit=output_byte_limit, **kw
         )
 
     async def terminal_output(self, session_id: str, terminal_id: str, **kw: Any) -> TerminalOutputResponse:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.terminal_output(self._v(session_id), terminal_id, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().terminal_output(vsid, terminal_id, **kw)
 
     async def wait_for_terminal_exit(self, session_id: str, terminal_id: str, **kw: Any) -> WaitForTerminalExitResponse:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.wait_for_terminal_exit(self._v(session_id), terminal_id, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().wait_for_terminal_exit(vsid, terminal_id, **kw)
 
     async def kill_terminal(self, session_id: str, terminal_id: str, **kw: Any) -> KillTerminalResponse | None:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.kill_terminal(self._v(session_id), terminal_id, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().kill_terminal(vsid, terminal_id, **kw)
 
     async def release_terminal(self, session_id: str, terminal_id: str, **kw: Any) -> ReleaseTerminalResponse | None:
-        if self.owner is not None:
-            self.owner.touch()
-        return await self.p._client.release_terminal(self._v(session_id), terminal_id, **kw)
+        self._touch()
+        vsid = self._v(session_id)
+        return await self._client().release_terminal(vsid, terminal_id, **kw)
+
+    async def create_elicitation(self, message: str, mode: Any, **kw: Any) -> CreateElicitationResponse:
+        self._touch()
+        bsid = getattr(mode, "session_id", None)
+        if bsid is not None:
+            mode = mode.model_copy(update={"session_id": self._v(bsid)})
+        return cast(CreateElicitationResponse, await self._client().create_elicitation(message, mode, **kw))
+
+    async def complete_elicitation(self, elicitation_id: str, **kw: Any) -> None:
+        self._touch()
+        if self.p._client is not None:
+            await self.p._client.complete_elicitation(elicitation_id, **kw)
+
+    async def auth_status_update(self, state: str, accounts: Any = None, **kw: Any) -> None:
+        self._touch()
+        if self.p._client is not None:
+            await self.p._client.auth_status_update(state, accounts=accounts, **kw)
+
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **kw: Any,
+    ) -> MessageMcpResponse:
+        self._touch()
+        vsid = self._v(session_id) if session_id is not None else None
+        return cast(
+            MessageMcpResponse,
+            await self._client().mcp_message(
+                server_id=server_id,
+                request_id=request_id,
+                method=method,
+                params=params,
+                session_id=vsid,
+                tool_call_id=tool_call_id,
+                **kw,
+            ),
+        )
+
+    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        self._touch()
+        return cast(dict[str, Any], await self._client().ext_method(method, params))
+
+    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+        self._touch()
+        if self.p._client is not None:
+            await self.p._client.ext_notification(method, params)

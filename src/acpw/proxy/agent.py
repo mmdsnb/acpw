@@ -6,34 +6,49 @@ import os
 import re
 import time
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Literal, cast
 
 from acp.exceptions import RequestError
 from acp.schema import (
+    AgentAuthCapabilities,
     AgentCapabilities,
     AgentMessageChunk,
     AllowedOutcome,
     AuthenticateResponse,
+    AuthStatusResponse,
     AvailableCommand,
     AvailableCommandInput,
     AvailableCommandsUpdate,
     ClientCapabilities,
     ClientSessionCapabilities,
+    CloseSessionResponse,
     CompactionCapabilities,
     ConfigOptionUpdate,
     CurrentModeUpdate,
+    DeleteSessionResponse,
+    DeniedOutcome,
     Implementation,
     InitializeResponse,
+    ListSessionsResponse,
     LoadSessionResponse,
+    LogoutResponse,
     NewSessionResponse,
     PromptResponse,
     RequestPermissionResponse,
+    ResumeSessionResponse,
+    SessionAdditionalDirectoriesCapabilities,
     SessionCapabilities,
+    SessionCloseCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
+    SessionDeleteCapabilities,
+    SessionInfo,
     SessionInfoUpdate,
+    SessionListCapabilities,
     SessionMode,
     SessionModeState,
+    SessionResumeCapabilities,
     SessionSystemPromptCapabilities,
     SessionTitleCapabilities,
     SessionUpdateCompactionSummaryChunk,
@@ -54,7 +69,7 @@ from acpw.bridge import AcpBridgeDelegate, BridgePool
 from acpw.config import Backend
 from acpw.errors import BackendGone
 from acpw.log import log
-from acpw.models import dump_model, join_model, model_option, probe_models, split_model
+from acpw.models import dump_model, join_model, model_option, probe_models, release_session, split_model
 from acpw.proxy.backend import BackendProcess
 from acpw.store import Store
 
@@ -177,6 +192,11 @@ class ProxyAgent:
         caps = backend_init.agent_capabilities
         # 只声明 ACPW 真正实现的能力；system_prompt 由 ACPW 按后端能力自动适配或兜底注入
         session_caps = SessionCapabilities(
+            list=SessionListCapabilities(),
+            close=SessionCloseCapabilities(),
+            delete=SessionDeleteCapabilities(),
+            resume=SessionResumeCapabilities(),
+            additional_directories=SessionAdditionalDirectoriesCapabilities(),
             system_prompt=SessionSystemPromptCapabilities(),
             title=SessionTitleCapabilities() if self._unstable else None,
         )
@@ -187,12 +207,34 @@ class ProxyAgent:
                 prompt_capabilities=caps.prompt_capabilities if caps else None,
                 mcp_capabilities=caps.mcp_capabilities if caps else None,
                 session_capabilities=session_caps,
+                auth=(
+                    AgentAuthCapabilities(
+                        logout=caps.auth.logout,
+                        status=caps.auth.status if self._unstable else None,
+                    )
+                    if caps and caps.auth
+                    else None
+                ),
             ),
+            auth_methods=backend_init.auth_methods,
             agent_info=Implementation(name="acpw", title="ACPW", version=__version__),
         )
 
     async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse | None:
-        return await self._require_backend().client.authenticate(method_id, **kw)
+        return cast(
+            AuthenticateResponse | None,
+            await self._call(lambda: self._require_backend().client.authenticate(method_id, **kw)),
+        )
+
+    async def logout(self, **kw: Any) -> LogoutResponse:
+        resp = await self._call(lambda: self._require_backend().client.logout(**kw))
+        return cast(LogoutResponse, resp) if resp is not None else LogoutResponse()
+
+    async def auth_status(self, **kw: Any) -> AuthStatusResponse:
+        return cast(
+            AuthStatusResponse,
+            await self._call(lambda: self._require_backend().client.auth_status(**kw)),
+        )
 
     async def new_session(
         self,
@@ -200,6 +242,7 @@ class ProxyAgent:
         additional_directories: list[str] | None = None,
         mcp_servers: Any = None,
         system_prompt: Any = None,
+        config_options: list[Any] | None = None,
         **kw: Any,
     ) -> NewSessionResponse:
         async with self._backend_lock:
@@ -223,24 +266,29 @@ class ProxyAgent:
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
         await self._probe_missing(cwd)
+        if config_options:
+            await self._apply_initial_config_options(vsid, config_options)
         self._schedule_commands_update(vsid)
         return NewSessionResponse(
             session_id=vsid,
             modes=self._synth_modes(sess),
-            config_options=self._synth_options(vsid, created.config_options),
+            config_options=self._synth_options(vsid, sess.native_config_options),
         )
 
-    async def load_session(
+    async def _restore_session(
         self,
-        cwd: str,
         session_id: str,
+        cwd: str,
+        additional_directories: list[str] | None = None,
         mcp_servers: Any = None,
         system_prompt: Any = None,
-        **kw: Any,
-    ) -> LoadSessionResponse:
+        config_options: list[Any] | None = None,
+    ) -> _Session:
         resolved_cwd = cwd or self._store.get_cwd(session_id) or "."
         self._store.add_session(session_id, resolved_cwd)
         sess = self._get_session(session_id, cwd=resolved_cwd)
+        if additional_directories is not None:
+            sess.additional_directories = additional_directories
         if mcp_servers is not None:
             sess.mcp_servers = mcp_servers
         if system_prompt is not None:
@@ -248,29 +296,120 @@ class ProxyAgent:
         await self._ensure_session(session_id)
         self._store.touch(session_id, self._name, os.getpid())
         await self._probe_missing(sess.cwd)
-        for kind, payload in self._store.timeline(session_id):
-            if kind == "message":
-                role, text = payload
-                chunk = (
-                    UserMessageChunk(content=TextContentBlock(text=text))
-                    if role == "user"
-                    else AgentMessageChunk(content=TextContentBlock(text=text))
-                )
-                await self._client.session_update(session_id, chunk)
-            elif self._client_compaction:
-                cid, status, summary = payload
-                update = SessionUpdateCompactionUpdate(
-                    compaction_id=cid,
-                    status=status,
-                    summary=[TextContentBlock(text=summary)] if summary else None,
-                )
-                await self._client.session_update(session_id, update)
+        if config_options:
+            await self._apply_initial_config_options(session_id, config_options)
+        return sess
+
+    async def load_session(
+        self,
+        cwd: str,
+        session_id: str,
+        mcp_servers: Any = None,
+        additional_directories: list[str] | None = None,
+        system_prompt: Any = None,
+        config_options: list[Any] | None = None,
+        **kw: Any,
+    ) -> LoadSessionResponse:
+        sess = await self._restore_session(
+            session_id,
+            cwd,
+            additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
+            system_prompt=system_prompt,
+            config_options=config_options,
+        )
+        if self._client is not None:
+            for kind, payload in self._store.timeline(session_id):
+                if kind == "message":
+                    role, text = payload
+                    chunk = (
+                        UserMessageChunk(content=TextContentBlock(text=text))
+                        if role == "user"
+                        else AgentMessageChunk(content=TextContentBlock(text=text))
+                    )
+                    await self._client.session_update(session_id, chunk)
+                elif self._client_compaction:
+                    cid, status, summary = payload
+                    update = SessionUpdateCompactionUpdate(
+                        compaction_id=cid,
+                        status=status,
+                        summary=[TextContentBlock(text=summary)] if summary else None,
+                    )
+                    await self._client.session_update(session_id, update)
+            title = self._store.get_title(session_id)
+            if title is not None:
+                await self._client.session_update(session_id, SessionInfoUpdate(title=title))
         self._schedule_commands_update(session_id)
         log(f"load_session {session_id} replayed from store")
         return LoadSessionResponse(
             modes=self._synth_modes(sess),
             config_options=self._synth_options(session_id, sess.native_config_options),
         )
+
+    async def resume_session(
+        self,
+        session_id: str,
+        cwd: str,
+        additional_directories: list[str] | None = None,
+        mcp_servers: Any = None,
+        system_prompt: Any = None,
+        config_options: list[Any] | None = None,
+        **kw: Any,
+    ) -> ResumeSessionResponse:
+        sess = await self._restore_session(
+            session_id,
+            cwd,
+            additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
+            system_prompt=system_prompt,
+            config_options=config_options,
+        )
+        self._schedule_commands_update(session_id)
+        log(f"resume_session {session_id} ready (no replay)")
+        return ResumeSessionResponse(
+            modes=self._synth_modes(sess),
+            config_options=self._synth_options(session_id, sess.native_config_options),
+        )
+
+    async def list_sessions(
+        self,
+        cwd: str | None = None,
+        cursor: str | None = None,
+        archived: str | None = None,
+        **kw: Any,
+    ) -> ListSessionsResponse:
+        offset = 0
+        if cursor is not None:
+            try:
+                offset = int(cursor)
+            except ValueError as exc:
+                raise RequestError(-32602, f"invalid cursor: {cursor}") from exc
+            if offset < 0:
+                raise RequestError(-32602, f"invalid cursor: {cursor}")
+        page_size = 50
+        rows, has_more = self._store.list_sessions(cwd=cwd, limit=page_size, offset=offset)
+        sessions = [
+            SessionInfo(
+                session_id=vsid,
+                cwd=row_cwd,
+                title=title,
+                updated_at=_iso_utc(ts),
+            )
+            for vsid, row_cwd, title, ts in rows
+        ]
+        next_cursor = str(offset + page_size) if has_more else None
+        return ListSessionsResponse(sessions=sessions, next_cursor=next_cursor)
+
+    async def close_session(self, session_id: str, **kw: Any) -> CloseSessionResponse:
+        await self._teardown_session(session_id, delete_remote=False)
+        log(f"close_session {session_id}")
+        return CloseSessionResponse()
+
+    async def delete_session(self, session_id: str, **kw: Any) -> DeleteSessionResponse:
+        await self._teardown_session(session_id, delete_remote=True)
+        self._store.purge([session_id])
+        log(f"delete_session {session_id}")
+        return DeleteSessionResponse()
 
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
         sess = self._get_session(session_id)
@@ -307,6 +446,7 @@ class ProxyAgent:
                 await self._close_turn(sess, turn, str(exc))
                 return PromptResponse(stop_reason="cancelled")
             except BaseException:
+                self._cancel_perm_tasks(sess)
                 self._flush_assistant(sess)
                 raise
         finally:
@@ -334,13 +474,20 @@ class ProxyAgent:
             value = raw
             config_id = self._model_id(self._name)
 
-        if self._is_mode_config(sess, config_id) and isinstance(value, str):
-            if value == YOLO_MODE_ID and not _has_native_yolo(sess.native_modes):
+        is_mode = self._is_mode_config(sess, config_id) and isinstance(value, str)
+        if is_mode and isinstance(value, str):
+            if value == YOLO_MODE_ID and not _has_native_yolo_session(sess):
                 await self._enable_proxy_yolo(sess)
                 return SetSessionConfigOptionResponse(
                     config_options=self._synth_options(session_id, sess.native_config_options)
                 )
             sess.yolo = False
+            self._store.set_mode(session_id, value)
+            if _mode_config_option(sess) is None and sess.native_modes is None and value == DEFAULT_FALLBACK_MODE.id:
+                await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
+                return SetSessionConfigOptionResponse(
+                    config_options=self._synth_options(session_id, sess.native_config_options)
+                )
 
         backend = self._require_backend()
         assert sess.bsid is not None
@@ -348,8 +495,9 @@ class ProxyAgent:
             lambda: backend.client.set_config_option(config_id=config_id, session_id=sess.bsid, value=value)
         )
         sess.native_config_options = list(resp.config_options) if resp.config_options is not None else None
-        if self._is_mode_config(sess, config_id) and isinstance(value, str):
+        if is_mode and isinstance(value, str):
             self._update_native_mode_id(sess, value)
+            await self._notify_mode(session_id, value)
         if is_model:
             chosen = model_option(resp.config_options)
             if chosen is not None:
@@ -359,14 +507,16 @@ class ProxyAgent:
     async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
         await self._ensure_session(session_id)
         sess = self._get_session(session_id)
-        if mode_id == YOLO_MODE_ID and not _has_native_yolo(sess.native_modes):
+        if mode_id == YOLO_MODE_ID and not _has_native_yolo_session(sess):
             await self._enable_proxy_yolo(sess)
             return SetSessionModeResponse()
 
         sess.yolo = False
+        self._store.set_mode(session_id, mode_id)
         # 后端未声明 modes 且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
         if sess.native_modes is None and mode_id == DEFAULT_FALLBACK_MODE.id:
             await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
+            await self._notify_mode_config(sess)
             return SetSessionModeResponse()
 
         backend = self._require_backend()
@@ -377,6 +527,7 @@ class ProxyAgent:
         )
         self._update_native_mode_id(sess, mode_id)
         await self._notify_mode(session_id, mode_id)
+        await self._notify_mode_config(sess)
         return resp
 
     async def set_session_title(self, session_id: str, title: str, **kw: Any) -> SetSessionTitleResponse:
@@ -389,6 +540,8 @@ class ProxyAgent:
 
     async def cancel(self, session_id: str, **kw: Any) -> None:
         sess = self._sessions.get(session_id)
+        if sess is not None:
+            self._cancel_perm_tasks(sess)
         bsid = sess.bsid if sess is not None else None
         backend = self._backend
         if bsid and backend is not None and backend.alive:
@@ -396,6 +549,29 @@ class ProxyAgent:
                 await asyncio.wait_for(backend.client.cancel(bsid), timeout=10)
             except Exception as exc:  # 后端卡死时不能拖住客户端的 cancel
                 log(f"cancel {bsid} failed: {exc!r}")
+
+    async def notify_mcp(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, Any] | None = None,
+        **kw: Any,
+    ) -> None:
+        backend = self._backend
+        if backend is not None and backend.alive:
+            await backend.client.notify_mcp(server_id, request_id, method, params=params, **kw)
+
+    async def ext_method(self, method: str, params: dict[str, Any]) -> dict[str, Any]:
+        return cast(
+            dict[str, Any],
+            await self._call(lambda: self._require_backend().client.ext_method(method, params)),
+        )
+
+    async def ext_notification(self, method: str, params: dict[str, Any]) -> None:
+        backend = self._backend
+        if backend is not None and backend.alive:
+            await backend.client.ext_notification(method, params)
 
     async def shutdown(self) -> None:
         async with self._backend_lock:
@@ -445,7 +621,7 @@ class ProxyAgent:
         elif isinstance(update, CurrentModeUpdate):
             if sess is not None:
                 self._update_native_mode_id(sess, update.current_mode_id)
-                if sess.yolo and not _has_native_yolo(sess.native_modes):
+                if sess.yolo and not _has_native_yolo_session(sess):
                     return  # 代理层 YOLO 生效期间，不让后端的默认模式回推覆盖前端显示
         elif isinstance(update, AvailableCommandsUpdate):
             if sess is not None:
@@ -483,20 +659,31 @@ class ProxyAgent:
 
     async def forward_permission(self, vsid: str, tool_call: Any, options: Any) -> RequestPermissionResponse:
         sess = self._get_session(vsid)
-        if sess.yolo:
+        if sess.yolo and not _has_native_yolo_session(sess):
             chosen = _pick_allow_option(options)
             if chosen is not None:
                 label = getattr(tool_call, "title", None) or getattr(tool_call, "tool_call_id", "")
                 log(f"yolo auto-approve {vsid}: {label} -> {chosen.option_id} ({chosen.kind})")
                 return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen.option_id))
-        task = asyncio.current_task()
-        if task is not None:
-            sess.perm_tasks.add(task)
+        if self._client is None:
+            return RequestPermissionResponse(outcome=DeniedOutcome())
+        req_task: asyncio.Task[RequestPermissionResponse] = asyncio.create_task(
+            self._client.request_permission(vsid, tool_call, options)
+        )
+        sess.perm_tasks.add(req_task)
         try:
-            return await self._client.request_permission(vsid, tool_call, options)
+            return await req_task
+        except asyncio.CancelledError:
+            cur = asyncio.current_task()
+            if cur is None or not cur.cancelling():
+                return RequestPermissionResponse(outcome=DeniedOutcome())
+            raise
         finally:
-            if task is not None:
-                sess.perm_tasks.discard(task)
+            sess.perm_tasks.discard(req_task)
+            if not req_task.done():
+                req_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await req_task
 
     # ---- /model 斜杠命令 ----
 
@@ -600,9 +787,7 @@ class ProxyAgent:
             return fuzzy[0], []
         return None, fuzzy
 
-    def _format_model_list(
-        self, entries: list[_ModelEntry], current: str | None, *, header: str | None = None
-    ) -> str:
+    def _format_model_list(self, entries: list[_ModelEntry], current: str | None, *, header: str | None = None) -> str:
         lines: list[str] = []
         if header:
             lines.append(header)
@@ -677,9 +862,7 @@ class ProxyAgent:
 
         if self._client is not None:
             with contextlib.suppress(Exception):
-                await self._client.session_update(
-                    session_id, ConfigOptionUpdate(config_options=resp.config_options)
-                )
+                await self._client.session_update(session_id, ConfigOptionUpdate(config_options=resp.config_options))
         extra = "（已切换后端并交接上下文）" if switched_backend else ""
         await self._notify(session_id, f"已切换到 {target.full_value}{extra}")
         return True
@@ -720,22 +903,145 @@ class ProxyAgent:
             if fallback is not None and sess.bsid is not None and self._backend is not None and self._backend.alive:
                 try:
                     await self._call(
-                        lambda: self._require_backend().client.set_session_mode(
-                            session_id=sess.bsid, mode_id=fallback
-                        )
+                        lambda: self._require_backend().client.set_session_mode(session_id=sess.bsid, mode_id=fallback)
                     )
                     self._update_native_mode_id(sess, fallback)
                 except Exception as exc:
                     log(f"leave plan mode before yolo on {sess.vsid} failed: {exc!r}")
         sess.yolo = True
+        self._store.set_mode(sess.vsid, YOLO_MODE_ID)
         log(f"mode {sess.vsid}: {YOLO_MODE_ID} (proxy yolo)")
         await self._notify_mode(sess.vsid, YOLO_MODE_ID)
+        await self._notify_mode_config(sess)
 
     async def _notify_mode(self, vsid: str, mode_id: str) -> None:
         if self._client is None:
             return
         with contextlib.suppress(Exception):
             await self._client.session_update(vsid, CurrentModeUpdate(current_mode_id=mode_id))
+
+    async def _notify_mode_config(self, sess: _Session) -> None:
+        if self._client is None or _mode_config_option(sess) is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._client.session_update(
+                sess.vsid,
+                ConfigOptionUpdate(config_options=self._synth_options(sess.vsid, sess.native_config_options)),
+            )
+
+    async def _reconcile_mode_after_create(
+        self, sess: _Session, backend: BackendProcess, bsid: str, *, push_update: bool
+    ) -> None:
+        """重建或跨后端切换后对齐模式与 YOLO 状态（持 _backend_lock 期间调用，不走 _call）。"""
+        desired = YOLO_MODE_ID if sess.yolo else self._store.get_mode(sess.vsid)
+        self._suppressed_bsids.add(bsid)
+        try:
+            if desired == YOLO_MODE_ID:
+                native_yolo = _find_native_yolo_id(sess)
+                if native_yolo is not None:
+                    sess.yolo = False
+                    mode_opt = _mode_config_option(sess)
+                    cur = (
+                        sess.native_modes.current_mode_id
+                        if sess.native_modes is not None
+                        else getattr(mode_opt, "current_value", None)
+                    )
+                    if cur != native_yolo:
+                        try:
+                            if sess.native_modes is not None:
+                                await asyncio.wait_for(
+                                    backend.client.set_session_mode(session_id=bsid, mode_id=native_yolo),
+                                    timeout=self._request_timeout,
+                                )
+                                self._update_native_mode_id(sess, native_yolo)
+                            elif mode_opt is not None:
+                                resp = await asyncio.wait_for(
+                                    backend.client.set_config_option(
+                                        config_id=mode_opt.id, session_id=bsid, value=native_yolo
+                                    ),
+                                    timeout=self._request_timeout,
+                                )
+                                if resp.config_options is not None:
+                                    sess.native_config_options = list(resp.config_options)
+                        except Exception as exc:
+                            log(f"reconcile native yolo {native_yolo} on {sess.vsid} failed: {exc!r}")
+                else:
+                    sess.yolo = True
+                    native = sess.native_modes
+                    if native is not None and native.current_mode_id.lower() == "plan":
+                        fallback = _pick_non_plan_mode(native)
+                        if fallback is not None:
+                            try:
+                                await asyncio.wait_for(
+                                    backend.client.set_session_mode(session_id=bsid, mode_id=fallback),
+                                    timeout=self._request_timeout,
+                                )
+                                self._update_native_mode_id(sess, fallback)
+                            except Exception as exc:
+                                log(f"leave plan mode on rebuild {sess.vsid} failed: {exc!r}")
+            else:
+                sess.yolo = False
+                native = sess.native_modes
+                if (
+                    desired is not None
+                    and native is not None
+                    and any(m.id == desired for m in native.available_modes)
+                    and native.current_mode_id != desired
+                ):
+                    try:
+                        await asyncio.wait_for(
+                            backend.client.set_session_mode(session_id=bsid, mode_id=desired),
+                            timeout=self._request_timeout,
+                        )
+                        self._update_native_mode_id(sess, desired)
+                    except Exception as exc:
+                        log(f"restore mode {desired} on {sess.vsid} failed: {exc!r}")
+        finally:
+            self._suppressed_bsids.discard(bsid)
+        if push_update:
+            await self._notify_mode(sess.vsid, self._synth_modes(sess).current_mode_id)
+
+    async def _apply_initial_config_options(self, session_id: str, config_options: list[Any]) -> None:
+        for opt in config_options:
+            cid = getattr(opt, "config_id", None)
+            val = getattr(opt, "value", None)
+            if cid is None or val is None:
+                continue
+            await self.set_config_option(cid, session_id, val)
+
+    def _cancel_perm_tasks(self, sess: _Session) -> None:
+        current = asyncio.current_task()
+        for task in list(sess.perm_tasks):
+            if task is not current and not task.done():
+                task.cancel()
+        sess.perm_tasks.clear()
+
+    async def _teardown_session(self, session_id: str, *, delete_remote: bool) -> None:
+        sess = self._sessions.pop(session_id, None)
+        self._bridges.revoke_session(session_id)
+        if sess is None:
+            return
+        self._cancel_perm_tasks(sess)
+        self._flush_assistant(sess)
+        bsid = sess.bsid
+        sess.bsid = None
+        if bsid is None:
+            return
+        self._b2v.pop(bsid, None)
+        self._suppressed_bsids.discard(bsid)
+        backend = self._backend
+        if backend is None or not backend.alive:
+            return
+        if sess.busy:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(backend.client.cancel(bsid), timeout=5)
+        try:
+            if delete_remote:
+                await asyncio.wait_for(release_session(backend.client, bsid), timeout=5)
+            else:
+                await asyncio.wait_for(backend.client.close_session(bsid), timeout=5)
+        except Exception as exc:
+            log(f"remote {'delete' if delete_remote else 'close'} {bsid} failed: {exc!r}")
 
     # ---- 内部 ----
 
@@ -870,12 +1176,7 @@ class ProxyAgent:
 
     async def _ensure_session(self, vsid: str) -> None:
         sess = self._get_session(vsid)
-        if (
-            self._backend is not None
-            and self._backend.alive
-            and sess.bsid is not None
-            and not sess.needs_rebuild
-        ):
+        if self._backend is not None and self._backend.alive and sess.bsid is not None and not sess.needs_rebuild:
             return
         async with self._backend_lock:
             if self._backend is None or not self._backend.alive:
@@ -890,6 +1191,7 @@ class ProxyAgent:
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
             await self._apply_choice(vsid, created.session_id)
+            await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
             await self._inject_handoff(vsid, created.session_id)
 
     def _bind(self, sess: _Session, bsid: str) -> None:
@@ -937,13 +1239,16 @@ class ProxyAgent:
         return _truncate_transcript(history, self._handoff_max_chars) if history else None
 
     def _upgrade_client_caps(self, caps: Any) -> ClientCapabilities:
-        """对后端声明 compaction 支持以拿到结构化压缩事件；对真实客户端是否转发另行记录。"""
+        """对后端声明 compaction 支持以拿到结构化压缩事件；非 unstable 传输剥离未路由的 unstable 能力。"""
         base = cast(ClientCapabilities, caps) if caps is not None else ClientCapabilities()
         upgraded = base.model_copy(deep=True)
         session = upgraded.session or ClientSessionCapabilities()
         self._client_compaction = session.compaction is not None
         session.compaction = CompactionCapabilities()
         upgraded.session = session
+        if not self._unstable:
+            upgraded.elicitation = None
+            upgraded.auth = None
         return upgraded
 
     # ---- 模型目录：把各后端的模型合成一个选择器，值编码为 backend/model ----
@@ -1020,17 +1325,23 @@ class ProxyAgent:
     def _synth_mode_option(self, sess: _Session | None, option: Any) -> Any:
         if sess is None or not isinstance(option, SessionConfigOptionSelect):
             return option
+        valid_values = _select_option_values(option.options)
+        synced_current = (
+            sess.native_modes.current_mode_id
+            if sess.native_modes is not None and sess.native_modes.current_mode_id in valid_values
+            else option.current_value
+        )
         if _has_native_yolo_options(option.options):
+            if synced_current != option.current_value:
+                return option.model_copy(update={"current_value": synced_current})
             return option
         if option.options and not isinstance(option.options[0], SessionConfigSelectOption):
             return option
-        yolo_opt = SessionConfigSelectOption(
-            value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description
-        )
+        yolo_opt = SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description)
         return option.model_copy(
             update={
                 "options": [*option.options, yolo_opt],
-                "current_value": YOLO_MODE_ID if sess.yolo else option.current_value,
+                "current_value": YOLO_MODE_ID if sess.yolo else synced_current,
             }
         )
 
@@ -1063,9 +1374,7 @@ class ProxyAgent:
         self._suppressed_bsids.add(bsid)
         try:
             await asyncio.wait_for(
-                backend.client.set_config_option(
-                    config_id=self._model_id(self._name), session_id=bsid, value=choice
-                ),
+                backend.client.set_config_option(config_id=self._model_id(self._name), session_id=bsid, value=choice),
                 timeout=self._request_timeout,
             )
         except TimeoutError as exc:
@@ -1124,14 +1433,12 @@ class ProxyAgent:
             self._store.set_setting("last_backend", target_name)
             self._store.touch(vsid, target_name, os.getpid())
             self._seed_catalog(target_name, native)
+            await self._reconcile_mode_after_create(sess, new, created.session_id, push_update=True)
             return native
 
     async def _close_turn(self, sess: _Session, turn: int, reason: str) -> None:
         log(f"backend died during turn {turn} of {sess.vsid}: {reason}")
-        for task in list(sess.perm_tasks):
-            if task is not asyncio.current_task():
-                task.cancel()
-        sess.perm_tasks.clear()
+        self._cancel_perm_tasks(sess)
         sess.needs_rebuild = True
         if sess.bsid is not None:
             self._b2v.pop(sess.bsid, None)
@@ -1201,6 +1508,31 @@ class ProxyAgent:
                     await task
 
 
+def _iso_utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _mode_config_option(sess: _Session | None) -> Any | None:
+    if sess is None:
+        return None
+    for opt in sess.native_config_options or []:
+        if getattr(opt, "category", None) == "mode":
+            return opt
+    return None
+
+
+def _select_option_values(options: Any) -> set[str]:
+    values: set[str] = set()
+    for item in options or []:
+        value = getattr(item, "value", None)
+        if isinstance(value, str):
+            values.add(value)
+        sub = getattr(item, "options", None)
+        if sub:
+            values.update(_select_option_values(sub))
+    return values
+
+
 def _has_native_yolo(modes: SessionModeState | None) -> bool:
     if modes is None:
         return False
@@ -1216,6 +1548,26 @@ def _has_native_yolo_options(options: Any) -> bool:
         if sub and _has_native_yolo_options(sub):
             return True
     return False
+
+
+def _has_native_yolo_session(sess: _Session) -> bool:
+    if _has_native_yolo(sess.native_modes):
+        return True
+    opt = _mode_config_option(sess)
+    return bool(opt is not None and _has_native_yolo_options(getattr(opt, "options", None)))
+
+
+def _find_native_yolo_id(sess: _Session) -> str | None:
+    if sess.native_modes is not None:
+        for m in sess.native_modes.available_modes:
+            if m.id.lower() in _NATIVE_YOLO_IDS:
+                return m.id
+    opt = _mode_config_option(sess)
+    if opt is not None:
+        for val in _select_option_values(getattr(opt, "options", None)):
+            if val.lower() in _NATIVE_YOLO_IDS:
+                return val
+    return None
 
 
 def _pick_non_plan_mode(modes: SessionModeState) -> str | None:
