@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from acpw import cli
-from acpw.config import load_backends
+from acpw.config import BridgeConfig, load_backends
 from acpw.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -67,6 +67,43 @@ def test_backend_add_with_double_dash(tmp_path: Path, monkeypatch: pytest.Monkey
     [backend] = load_backends(cfg)
     assert backend.name == "agent"
     assert backend.cmd == ["acp", "--verbose"]
+
+
+def test_backend_add_remote_infers_ssh_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    assert cli.main(["backend", "add", "-r", "agy", "ssh", "cai", "/root/.local/bin/agy", "acp"]) == 0
+    [backend] = load_backends(cfg)
+    assert backend.cmd == ["ssh", "cai", "/root/.local/bin/agy", "acp"]
+    assert backend.bridge == BridgeConfig(name="front", host="cai")
+
+    assert cli.main(["backend", "list"]) == 0
+    assert "bridge: MCP front -> cai" in capsys.readouterr().out
+
+
+def test_backend_add_remote_keeps_ssh_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    cmd = ["ssh", "-p", "2222", "-oBatchMode=yes", "-l", "root", "box", "agent", "acp"]
+    assert cli.main(["backend", "add", "-r", "x", *cmd]) == 0
+    [backend] = load_backends(cfg)
+    assert backend.bridge == BridgeConfig(
+        name="front", host="box", options=["-p", "2222", "-oBatchMode=yes", "-l", "root"]
+    )
+
+
+def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACPW_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "-r", "x", "agent", "acp"])
 
 
 def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -155,6 +192,14 @@ def test_check_non_acp_command(capsys: pytest.CaptureFixture[str]) -> None:
 
 def test_check_multi_token_command() -> None:
     assert cli.main(["check", "--", sys.executable, str(FIXTURES / "echo_agent.py")]) == 0
+
+
+def test_check_remote_requires_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ACPW_CONFIG", str(tmp_path / "config.toml"))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    with pytest.raises(SystemExit):
+        cli.main(["check", "-r", sys.executable, str(FIXTURES / "echo_agent.py")])
 
 
 def test_check_passes_backend_flags(tmp_path: Path) -> None:

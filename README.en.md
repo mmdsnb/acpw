@@ -24,6 +24,25 @@ acpw backend add qoder qoder --acp
 acpw check opencode acp     # handshake + session/new + model probe; no prompt, no quota spent
 ```
 
+When the backend runs on another machine (e.g. an agent over ssh), add `-r`: ACPW then also bridges
+**this** machine's filesystem and terminal to the remote agent over MCP (both tunnel ports are allocated
+dynamically; the URL only lives in the acpw process memory):
+
+```bash
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # login shell; ssh host inferred
+```
+
+Verify before registering (handshake + session/new + model probe, bridge included; writes no config,
+sends no prompt):
+
+```bash
+acpw check -r ssh user@host "bash -lc 'agy acp'"
+```
+
+Pass the remote command as **one** argv element (double quotes locally, single quotes inside): ssh joins
+arguments with spaces and does not re-quote, so forms like `ssh -lc user@host "agy acp"` fall apart remotely.
+Connection options such as `-p` and `-l` go before the host and are reused by the bridge tunnel.
+
 Register it as an agent in any ACP-capable client:
 
 ```json
@@ -59,6 +78,11 @@ flowchart LR
 - The client only sees a virtual session `acpw-N`; real backend sessionIds stay in an internal map.
 - Switching happens only at turn boundaries. If a backend dies mid-turn, that turn returns `cancelled` with a note and the next turn rebuilds; file changes stay in the workspace.
 - Rebuild injects the history as one silent prompt (latest compaction summary + tail, or full history when no compaction), relying on nothing beyond basic session/prompt.
+- Backends registered with `-r` get a `front` MCP server on every session: an in-process HTTP server
+  (`127.0.0.1:0`) plus an `ssh -R 0:127.0.0.1:<port>` reverse tunnel exposing this machine's
+  `fs_read` / `fs_write` / `fs_list` / `shell`. The bridge lives and dies with the acpw process and is
+  re-injected after rebuilds/switches; if the tunnel cannot start it only logs a warning and the session
+  is still created.
 - Messages live in SQLite. `acpw status` lists sessions (title when present); `acpw clean --days 30` removes exited sessions idle for 30+ days.
 
 ## Support scope

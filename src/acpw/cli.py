@@ -14,8 +14,9 @@ from acp import run_agent
 from acp.interfaces import Agent
 
 from acpw import __version__
+from acpw.bridge import Bridge
 from acpw.check import check_command
-from acpw.config import Backend, config_path, load_backends, save_backends
+from acpw.config import Backend, BridgeConfig, config_path, load_backends, save_backends
 from acpw.log import log
 from acpw.proxy import ProxyAgent
 from acpw.store import Store, default_home
@@ -43,6 +44,10 @@ examples:
   acpw backend add opencode opencode acp
   acpw backend add qoder qoder --acp
   acpw backend add "opencode acp"            # derive the name from the executable
+  acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"
+                                             # remote backend: remote command as ONE argv
+                                             # (ssh does not re-quote); also bridges this
+                                             # machine's fs/shell via an ssh -R tunnel
 """
 
 CHECK_EXAMPLES = """\
@@ -51,6 +56,8 @@ examples:
   acpw check opencode acp                    # a raw command, args passed through as-is
   acpw check qoder --acp                     # backend flags pass through untouched
   acpw check --cwd /repo qoder --acp         # check options must come before the command
+  acpw check -r agy                          # remote backend: also verify the fs/shell bridge
+  acpw check -r ssh user@host "bash -lc 'agy acp'"
 """
 
 
@@ -89,6 +96,13 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     badd.add_argument(
+        "-r",
+        "--remote",
+        action="store_true",
+        help="backend runs on a remote host: also expose this machine's fs/shell to it "
+        "through an ssh -R MCP tunnel (host inferred from `ssh HOST ...`)",
+    )
+    badd.add_argument(
         "rest",
         nargs=argparse.REMAINDER,
         metavar="NAME [COMMAND [ARGS...]]",
@@ -110,6 +124,13 @@ def main(argv: list[str] | None = None) -> int:
         help="check whether a command can serve as an ACP backend",
         epilog=CHECK_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    check.add_argument(
+        "-r",
+        "--remote",
+        action="store_true",
+        help="also start the fs/shell bridge and pass it to session/new "
+        "(uses the backend's configured bridge, or infers it from `ssh ...`)",
     )
     check.add_argument(
         "target",
@@ -227,6 +248,32 @@ def _parse_backend_args(rest: list[str]) -> tuple[str, list[str]]:
     return Path(cmd[0]).name, cmd
 
 
+_SSH_VALUED = {
+    "-b", "-c", "-D", "-E", "-F", "-i", "-J", "-L", "-l", "-m",
+    "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+}  # fmt: skip
+
+
+def _ssh_conn(cmd: list[str]) -> tuple[str, list[str]] | None:
+    """从 `ssh [OPTIONS] HOST ...` 推断 (主机, 主机级选项)；选项会一并写进桥配置。"""
+    if not cmd or Path(cmd[0]).name != "ssh":
+        return None
+    options: list[str] = []
+    skip = False
+    for token in cmd[1:]:
+        if skip:
+            options.append(token)
+            skip = False
+            continue
+        if token.startswith("-"):
+            options.append(token)
+            if len(token) == 2 and token in _SSH_VALUED:
+                skip = True
+            continue
+        return token, options
+    return None
+
+
 def _resolve_target(tokens: list[str]) -> list[str]:
     if len(tokens) == 1:
         token = tokens[0]
@@ -240,6 +287,21 @@ def _resolve_target(tokens: list[str]) -> list[str]:
     return tokens
 
 
+def _check_bridge(tokens: list[str], cmd: list[str]) -> Bridge:
+    if len(tokens) == 1:
+        for backend in load_backends(config_path()):
+            if backend.name == tokens[0] and backend.bridge is not None:
+                return Bridge(backend.bridge)
+    conn = _ssh_conn(cmd)
+    if conn is None:
+        raise SystemExit(
+            "-r needs an ssh command like `ssh [OPTIONS] HOST ...`, "
+            "or a configured backend that already has a bridge"
+        )
+    host, options = conn
+    return Bridge(BridgeConfig(name="front", host=host, options=options))
+
+
 def _check(args: argparse.Namespace) -> int:
     tokens = args.target
     if tokens[:1] == ["--"]:
@@ -247,7 +309,8 @@ def _check(args: argparse.Namespace) -> int:
     if not tokens:
         raise SystemExit("usage: acpw check TARGET [ARGS...]")
     cmd = _resolve_target(tokens)
-    report = asyncio.run(check_command(cmd, cwd=args.cwd))
+    bridge = _check_bridge(tokens, cmd) if args.remote else None
+    report = asyncio.run(check_command(cmd, cwd=args.cwd, bridge=bridge))
     if report.agent:
         print(f"✓ handshake: {report.agent}, protocol v{report.protocol_version}")
     if report.session_id:
@@ -258,8 +321,14 @@ def _check(args: argparse.Namespace) -> int:
             print("- model picker: no category=model option; model switching unavailable (single backend still works)")
         if report.can_delete:
             print("✓ session/delete: supported (probe session removed)")
+        elif report.can_close:
+            print("- session/delete: unsupported; session/close used (probe may linger on backend storage; harmless)")
         else:
             print("- session/delete: unsupported (probe session may linger; harmless)")
+        if report.bridge is not None and report.bridge.startswith("up"):
+            print(f"✓ bridge: {report.bridge}")
+        elif report.bridge is not None:
+            print(f"- bridge: {report.bridge} (session created without it)")
     if report.ok:
         print("verdict: usable as an ACP backend")
         return 0
@@ -285,12 +354,24 @@ def _backend(args: argparse.Namespace) -> int:
         for b in backends:
             mark = "  (last used)" if b.name == last else ""
             print(f"{b.name:<{width}}  {' '.join(b.cmd)}{mark}")
+            if b.bridge is not None:
+                print(f"{'':<{width}}  bridge: MCP {b.bridge.name} -> {b.bridge.host} (this machine's fs/shell)")
         return 0
     if args.action == "add":
         name, cmd = _parse_backend_args(args.rest)
         if "/" in name:
             raise SystemExit('backend name must not contain "/" (it separates backend and model)')
-        entry = Backend(name, cmd)
+        bridge = None
+        if args.remote:
+            conn = _ssh_conn(cmd)
+            if conn is None:
+                raise SystemExit(
+                    "-r infers the ssh connection from a command like `ssh HOST ...`; "
+                    "for other launchers add `bridge = { host = ... }` to config.toml by hand"
+                )
+            host, options = conn
+            bridge = BridgeConfig(name="front", host=host, options=options)
+        entry = Backend(name, cmd, bridge)
         for i, b in enumerate(backends):
             if b.name == name:
                 backends[i] = entry
@@ -298,7 +379,8 @@ def _backend(args: argparse.Namespace) -> int:
         else:
             backends.append(entry)
         save_backends(path, backends)
-        print(f"saved backend {name} -> {path}")
+        note = f" (bridge {bridge.name} -> {bridge.host})" if bridge is not None else ""
+        print(f"saved backend {name} -> {path}{note}")
         return 0
     # remove
     kept = [b for b in backends if b.name != args.name]

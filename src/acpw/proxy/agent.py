@@ -34,6 +34,7 @@ from acp.schema import (
     UserMessageChunk,
 )
 
+from acpw.bridge import Bridge
 from acpw.config import Backend
 from acpw.errors import BackendGone
 from acpw.log import log
@@ -70,6 +71,7 @@ class ProxyAgent:
         self._client_compaction = False
         self._request_timeout = float(os.environ.get("ACPW_REQUEST_TIMEOUT", "120"))
         self._stall_timeout = float(os.environ.get("ACPW_STALL_TIMEOUT", "600"))
+        self._bridges: dict[str, Bridge] = {}
 
     def on_connect(self, conn: Any) -> None:
         self._client = conn
@@ -99,7 +101,7 @@ class ProxyAgent:
                 if self._unstable
                 else None,
             ),
-            agent_info=Implementation(name="acpw", title="ACPW", version="0.0.3"),
+            agent_info=Implementation(name="acpw", title="ACPW", version="0.0.4"),
         )
 
     async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse | None:
@@ -117,13 +119,13 @@ class ProxyAgent:
             await self._spawn_backend()
         backend = self._require_backend()
         vsid = self._store.claim_vsid(cwd)
-        created = await self._call(
-            lambda: backend.client.new_session(
-                cwd=cwd,
-                additional_directories=additional_directories,
-                mcp_servers=mcp_servers,
-                system_prompt=system_prompt,
-            )
+        created = await self._new_session(
+            backend.client,
+            self._name,
+            cwd=cwd,
+            additional_directories=additional_directories,
+            mcp_servers=mcp_servers,
+            system_prompt=system_prompt,
         )
         self._bind(vsid, created.session_id, cwd)
         self._store.touch(vsid, self._name, os.getpid())
@@ -232,6 +234,8 @@ class ProxyAgent:
                 log(f"cancel {bsid} failed: {exc!r}")
 
     async def shutdown(self) -> None:
+        for name in list(self._bridges):
+            await self._close_bridge(name)
         await self._stop_backend()
         self._store.close()
         log("down")
@@ -310,6 +314,59 @@ class ProxyAgent:
             await self._backend.stop()
             self._backend = None
 
+    def _bridge_for(self, name: str) -> Bridge | None:
+        backend = self._backends.get(name)
+        if backend is None or backend.bridge is None:
+            return None
+        bridge = self._bridges.get(name)
+        if bridge is None:
+            bridge = Bridge(backend.bridge)
+            self._bridges[name] = bridge
+        return bridge
+
+    async def _close_bridge(self, name: str) -> None:
+        bridge = self._bridges.pop(name, None)
+        if bridge is not None:
+            try:
+                await bridge.close()
+            except Exception as exc:  # 清理阶段尽力而为
+                log(f"bridge {name} close failed: {exc!r}")
+
+    async def _mcp_servers(self, name: str, extra: Any) -> Any:
+        """客户端注入的 mcpServers + 该后端配置的桥（本机 fs/shell），桥不可用时降级为原列表。"""
+        bridge = self._bridge_for(name)
+        if bridge is None:
+            return extra
+        entry = await bridge.mcp_server()
+        if entry is None:
+            log(f"bridge {bridge.name} for backend {name} unavailable; continuing without it")
+            return extra
+        return [*(extra or []), entry]
+
+    async def _new_session(self, client: Any, name: str, *, timeout: float | None = None, **kw: Any) -> Any:
+        """new_session 统一入口：附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
+        extra = kw.pop("mcp_servers", None)
+        mcp = await self._mcp_servers(name, extra)
+
+        async def attempt(servers: Any) -> Any:
+            def factory() -> Any:
+                return client.new_session(mcp_servers=servers, **kw)
+
+            if timeout is None:
+                return await self._call(factory)
+            return await asyncio.wait_for(factory(), timeout=timeout)
+
+        try:
+            return await attempt(mcp)
+        except BackendGone:
+            raise
+        except Exception as exc:
+            if mcp is extra:
+                raise
+            log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
+            await self._close_bridge(name)
+            return await attempt(extra)
+
     async def _ensure_session(self, vsid: str) -> None:
         if self._backend is None or not self._backend.alive:
             await self._spawn_backend()
@@ -317,7 +374,7 @@ class ProxyAgent:
         if vsid in self._v2b and vsid not in self._needs_rebuild:
             return
         cwd = self._cwd.get(vsid, ".")
-        created = await self._call(lambda: backend.client.new_session(cwd=cwd, mcp_servers=[]))
+        created = await self._new_session(backend.client, self._name, cwd=cwd, mcp_servers=[])
         self._bind(vsid, created.session_id, cwd)
         self._needs_rebuild.discard(vsid)
         self._seed_catalog(self._name, created.config_options)
@@ -475,8 +532,8 @@ class ProxyAgent:
         new = BackendProcess(target.cmd, self)
         try:
             await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
-            created = await asyncio.wait_for(
-                new.client.new_session(cwd=cwd, mcp_servers=[]), timeout=self._request_timeout
+            created = await self._new_session(
+                new.client, target_name, cwd=cwd, mcp_servers=[], timeout=self._request_timeout
             )
             resp = await asyncio.wait_for(
                 new.client.set_config_option(

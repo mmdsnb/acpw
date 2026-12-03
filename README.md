@@ -24,6 +24,22 @@ acpw backend add qoder qoder --acp
 acpw check opencode acp     # 自检：握手 + 建会话 + 探测模型，不发 prompt、不耗额度
 ```
 
+后端在另一台机器上（如 ssh 远程跑 agent）时加 `-r`，ACPW 会顺便把**本机**的文件系统与终端
+通过 MCP 桥给远程 agent（隧道端口由两端各自随机分配，URL 只存在于 acpw 进程内存中）：
+
+```bash
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # 登录 shell；ssh 主机自动推断
+```
+
+注册前可以先自检（握手 + 建会话 + 探模型，连桥一起验证；不写配置、不发 prompt）：
+
+```bash
+acpw check -r ssh user@host "bash -lc 'agy acp'"
+```
+
+远端命令要作为**一个** argv 传给 ssh（本地双引号、内部单引号）：ssh 只把参数按空格拼接、不再补引号，
+所以 `ssh -lc user@host "agy acp"` 这类写法到远端会散架；`-p`、`-l` 等连接选项放在 host 之前，会随桥配置复用。
+
 在任意支持 ACP 的客户端里注册为 agent：
 
 ```json
@@ -59,6 +75,9 @@ flowchart LR
 - 客户端只见 `acpw-N` 虚拟会话，后端的真实 sessionId 只在内部映射。
 - 切换只在 turn 边界发生。turn 中途后端死亡：本轮 `cancelled` 并说明，下一轮重建；文件改动留在工作区。
 - 重建时把历史作为一条静默 prompt 注入（有压缩摘要用「摘要 + 之后的消息」，否则全量历史），不依赖 `session/load`、`resume` 等可选能力。
+- 通过 `-r` 注册的远程后端，每建会话都会收到一个 `front` MCP server：它由 acpw 进程内的 HTTP server
+  （`127.0.0.1:0`）+ `ssh -R 0:127.0.0.1:<port>` 反向隧道组成，暴露本机的 `fs_read` / `fs_write` / `fs_list` / `shell`。
+  桥随 acpw 进程启停，重建/切换后自动重新注入；隧道起不来时只告警，会话照常建立。
 - 消息落在 SQLite。`acpw status` 查看会话（有 title 显示 title），`acpw clean --days 30` 清理已退出且 30 天无活动的会话。
 
 ## 支持范围

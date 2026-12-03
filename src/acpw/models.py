@@ -56,8 +56,22 @@ class SilentClient:
         return None
 
 
+async def release_session(conn: Any, session_id: str) -> tuple[bool, bool]:
+    """探测会话尽力释放：delete 优先，退化为 close（如 agy 仅支持 close）。返回 (deleted, closed)。"""
+    try:
+        await conn.delete_session(session_id)
+        return True, True
+    except Exception:
+        pass
+    try:
+        await conn.close_session(session_id)
+        return False, True
+    except Exception:
+        return False, False
+
+
 async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any] | None:
-    """临时建一个会话拿 model 列表，随后删除（后端不支持 delete 时容忍残留）。"""
+    """临时建一个会话拿 model 列表，随后释放（delete → close，均不支持时容忍残留）。"""
 
     async def run() -> dict[str, Any] | None:
         async with spawn_agent_process(
@@ -67,14 +81,11 @@ async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dic
             transport_kwargs={"stderr": None},
         ) as (conn, _proc):
             await conn.initialize(
-                PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="acpw-probe", version="0.0.3")
+                PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="acpw-probe", version="0.0.4")
             )
             session = await conn.new_session(cwd=cwd)
             data = dump_model(model_option(session.config_options))
-            try:
-                await conn.delete_session(session.session_id)
-            except Exception:
-                pass
+            await release_session(conn, session.session_id)
             return data
 
     try:
