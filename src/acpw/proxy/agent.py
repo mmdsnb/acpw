@@ -12,6 +12,7 @@ from acp.exceptions import RequestError
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
+    AllowedOutcome,
     AuthenticateResponse,
     AvailableCommand,
     AvailableCommandInput,
@@ -20,6 +21,7 @@ from acp.schema import (
     ClientSessionCapabilities,
     CompactionCapabilities,
     ConfigOptionUpdate,
+    CurrentModeUpdate,
     Implementation,
     InitializeResponse,
     LoadSessionResponse,
@@ -30,6 +32,8 @@ from acp.schema import (
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionInfoUpdate,
+    SessionMode,
+    SessionModeState,
     SessionSystemPromptCapabilities,
     SessionTitleCapabilities,
     SessionUpdateCompactionSummaryChunk,
@@ -60,6 +64,26 @@ HANDOFF_HEADER = (
 )
 PROBE_FAILURE_BACKOFF = 60.0
 
+YOLO_MODE_ID = "bypassPermissions"
+YOLO_MODE = SessionMode(
+    id=YOLO_MODE_ID,
+    name="YOLO",
+    description="自动批准本次会话的工具权限请求（由 ACPW 代理放通，切回其他模式即恢复审批）",
+)
+DEFAULT_FALLBACK_MODE = SessionMode(
+    id="default",
+    name="Default",
+    description="正常模式，按需请求权限确认",
+)
+_NATIVE_YOLO_IDS = {
+    "yolo",
+    "bypasspermissions",
+    "bypass-permissions",
+    "bypass_permissions",
+    "auto-approve",
+    "auto_approve",
+}
+
 MODEL_COMMAND = AvailableCommand(
     name="model",
     description="查看可用模型或切换后端/模型（用法: /model 或 /model <序号|后端名|后端/模型|关键词>）",
@@ -89,6 +113,9 @@ class _Session:
     needs_rebuild: bool = False
     busy: bool = False
     commands_sent: bool = False
+    yolo: bool = False
+    native_modes: SessionModeState | None = None
+    native_config_options: list[Any] | None = None
     additional_directories: list[str] | None = None
     mcp_servers: Any = None
     system_prompt: Any = None
@@ -190,6 +217,8 @@ class ProxyAgent:
             self._sessions[vsid] = sess
             created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
+            sess.native_modes = created.modes
+            sess.native_config_options = list(created.config_options) if created.config_options is not None else None
             self._store.touch(vsid, self._name, os.getpid())
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
@@ -197,7 +226,7 @@ class ProxyAgent:
         self._schedule_commands_update(vsid)
         return NewSessionResponse(
             session_id=vsid,
-            modes=created.modes,
+            modes=self._synth_modes(sess),
             config_options=self._synth_options(vsid, created.config_options),
         )
 
@@ -238,7 +267,10 @@ class ProxyAgent:
                 await self._client.session_update(session_id, update)
         self._schedule_commands_update(session_id)
         log(f"load_session {session_id} replayed from store")
-        return LoadSessionResponse(config_options=self._synth_options(session_id, None))
+        return LoadSessionResponse(
+            modes=self._synth_modes(sess),
+            config_options=self._synth_options(session_id, sess.native_config_options),
+        )
 
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
         sess = self._get_session(session_id)
@@ -289,6 +321,7 @@ class ProxyAgent:
         self, config_id: str, session_id: str, value: str | bool, **kw: Any
     ) -> SetSessionConfigOptionResponse:
         await self._ensure_session(session_id)
+        sess = self._get_session(session_id)
         is_model = self._is_model_config(config_id)
         if is_model and isinstance(value, str):
             target, raw = split_model(value)
@@ -296,16 +329,27 @@ class ProxyAgent:
                 if target not in self._backends:
                     raise RequestError(-32602, f"未知后端 {target}")
                 native = await self._switch(session_id, target, raw)
+                sess.native_config_options = list(native)
                 return SetSessionConfigOptionResponse(config_options=self._synth_options(session_id, native))
             value = raw
             config_id = self._model_id(self._name)
 
-        sess = self._get_session(session_id)
+        if self._is_mode_config(sess, config_id) and isinstance(value, str):
+            if value == YOLO_MODE_ID and not _has_native_yolo(sess.native_modes):
+                await self._enable_proxy_yolo(sess)
+                return SetSessionConfigOptionResponse(
+                    config_options=self._synth_options(session_id, sess.native_config_options)
+                )
+            sess.yolo = False
+
         backend = self._require_backend()
         assert sess.bsid is not None
         resp = await self._call(
             lambda: backend.client.set_config_option(config_id=config_id, session_id=sess.bsid, value=value)
         )
+        sess.native_config_options = list(resp.config_options) if resp.config_options is not None else None
+        if self._is_mode_config(sess, config_id) and isinstance(value, str):
+            self._update_native_mode_id(sess, value)
         if is_model:
             chosen = model_option(resp.config_options)
             if chosen is not None:
@@ -315,12 +359,25 @@ class ProxyAgent:
     async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
         await self._ensure_session(session_id)
         sess = self._get_session(session_id)
+        if mode_id == YOLO_MODE_ID and not _has_native_yolo(sess.native_modes):
+            await self._enable_proxy_yolo(sess)
+            return SetSessionModeResponse()
+
+        sess.yolo = False
+        # 后端未声明 modes 且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
+        if sess.native_modes is None and mode_id == DEFAULT_FALLBACK_MODE.id:
+            await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
+            return SetSessionModeResponse()
+
         backend = self._require_backend()
         assert sess.bsid is not None
-        return cast(
+        resp = cast(
             SetSessionModeResponse | None,
             await self._call(lambda: backend.client.set_session_mode(session_id=sess.bsid, mode_id=mode_id, **kw)),
         )
+        self._update_native_mode_id(sess, mode_id)
+        await self._notify_mode(session_id, mode_id)
+        return resp
 
     async def set_session_title(self, session_id: str, title: str, **kw: Any) -> SetSessionTitleResponse:
         title = title.strip()
@@ -376,6 +433,8 @@ class ProxyAgent:
             if not self._client_compaction:
                 return
         elif isinstance(update, ConfigOptionUpdate):
+            if sess is not None:
+                sess.native_config_options = list(update.config_options)
             chosen = model_option(update.config_options)
             if chosen is not None:
                 self._store.set_model_choice(vsid, self._name, chosen.current_value)
@@ -383,6 +442,11 @@ class ProxyAgent:
                 vsid, ConfigOptionUpdate(config_options=self._synth_options(vsid, update.config_options))
             )
             return
+        elif isinstance(update, CurrentModeUpdate):
+            if sess is not None:
+                self._update_native_mode_id(sess, update.current_mode_id)
+                if sess.yolo and not _has_native_yolo(sess.native_modes):
+                    return  # 代理层 YOLO 生效期间，不让后端的默认模式回推覆盖前端显示
         elif isinstance(update, AvailableCommandsUpdate):
             if sess is not None:
                 sess.commands_sent = True
@@ -419,6 +483,12 @@ class ProxyAgent:
 
     async def forward_permission(self, vsid: str, tool_call: Any, options: Any) -> RequestPermissionResponse:
         sess = self._get_session(vsid)
+        if sess.yolo:
+            chosen = _pick_allow_option(options)
+            if chosen is not None:
+                label = getattr(tool_call, "title", None) or getattr(tool_call, "tool_call_id", "")
+                log(f"yolo auto-approve {vsid}: {label} -> {chosen.option_id} ({chosen.kind})")
+                return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen.option_id))
         task = asyncio.current_task()
         if task is not None:
             sess.perm_tasks.add(task)
@@ -614,6 +684,59 @@ class ProxyAgent:
         await self._notify(session_id, f"已切换到 {target.full_value}{extra}")
         return True
 
+    # ---- 模式与代理层 YOLO ----
+
+    def _synth_modes(self, sess: _Session) -> SessionModeState:
+        """合成会话模式：若后端未原生声明 YOLO，则补充代理层 bypassPermissions(YOLO) 选项。"""
+        native = sess.native_modes
+        if native is None:
+            return SessionModeState(
+                current_mode_id=YOLO_MODE_ID if sess.yolo else DEFAULT_FALLBACK_MODE.id,
+                available_modes=[DEFAULT_FALLBACK_MODE, YOLO_MODE],
+            )
+        if _has_native_yolo(native):
+            return native
+        modes = [*native.available_modes, YOLO_MODE]
+        current = YOLO_MODE_ID if sess.yolo else native.current_mode_id
+        return SessionModeState(current_mode_id=current, available_modes=modes)
+
+    def _update_native_mode_id(self, sess: _Session, mode_id: str) -> None:
+        if sess.native_modes is not None:
+            sess.native_modes = sess.native_modes.model_copy(update={"current_mode_id": mode_id})
+
+    def _is_mode_config(self, sess: _Session, config_id: str) -> bool:
+        if config_id == "mode":
+            return True
+        for opt in sess.native_config_options or []:
+            if getattr(opt, "category", None) == "mode" and getattr(opt, "id", None) == config_id:
+                return True
+        return False
+
+    async def _enable_proxy_yolo(self, sess: _Session) -> None:
+        """开启代理层 YOLO：若后端正停在 plan 模式，先切回执行模式避免卡在只读态。"""
+        native = sess.native_modes
+        if native is not None and native.current_mode_id.lower() == "plan":
+            fallback = _pick_non_plan_mode(native)
+            if fallback is not None and sess.bsid is not None and self._backend is not None and self._backend.alive:
+                try:
+                    await self._call(
+                        lambda: self._require_backend().client.set_session_mode(
+                            session_id=sess.bsid, mode_id=fallback
+                        )
+                    )
+                    self._update_native_mode_id(sess, fallback)
+                except Exception as exc:
+                    log(f"leave plan mode before yolo on {sess.vsid} failed: {exc!r}")
+        sess.yolo = True
+        log(f"mode {sess.vsid}: {YOLO_MODE_ID} (proxy yolo)")
+        await self._notify_mode(sess.vsid, YOLO_MODE_ID)
+
+    async def _notify_mode(self, vsid: str, mode_id: str) -> None:
+        if self._client is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._client.session_update(vsid, CurrentModeUpdate(current_mode_id=mode_id))
+
     # ---- 内部 ----
 
     def _sync_bridge_delegate(self) -> None:
@@ -762,6 +885,8 @@ class ProxyAgent:
                 return
             created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
+            sess.native_modes = created.modes
+            sess.native_config_options = list(created.config_options) if created.config_options is not None else None
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
             await self._apply_choice(vsid, created.session_id)
@@ -892,21 +1017,41 @@ class ProxyAgent:
             options=options,
         )
 
+    def _synth_mode_option(self, sess: _Session | None, option: Any) -> Any:
+        if sess is None or not isinstance(option, SessionConfigOptionSelect):
+            return option
+        if _has_native_yolo_options(option.options):
+            return option
+        if option.options and not isinstance(option.options[0], SessionConfigSelectOption):
+            return option
+        yolo_opt = SessionConfigSelectOption(
+            value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description
+        )
+        return option.model_copy(
+            update={
+                "options": [*option.options, yolo_opt],
+                "current_value": YOLO_MODE_ID if sess.yolo else option.current_value,
+            }
+        )
+
     def _synth_options(self, vsid: str, native: Any) -> list[Any]:
+        sess = self._sessions.get(vsid)
         options = list(native or [])
         model = self._aggregate(vsid)
-        if model is None:
-            return options
         out: list[Any] = []
         replaced = False
         for option in options:
-            if getattr(option, "category", None) == "model":
+            cat = getattr(option, "category", None)
+            if cat == "model" and model is not None:
                 if not replaced:
                     out.append(model)
                     replaced = True
                 continue
+            if cat == "mode":
+                out.append(self._synth_mode_option(sess, option))
+                continue
             out.append(option)
-        if not replaced:
+        if model is not None and not replaced:
             out.insert(0, model)
         return out
 
@@ -972,6 +1117,8 @@ class ProxyAgent:
             self._b2v.clear()
             sess.bsid = None
             self._bind(sess, created.session_id)
+            sess.native_modes = created.modes
+            sess.native_config_options = list(native)
             sess.needs_rebuild = False
             self._store.set_model_choice(vsid, target_name, raw_model)
             self._store.set_setting("last_backend", target_name)
@@ -1052,6 +1199,44 @@ class ProxyAgent:
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
+
+
+def _has_native_yolo(modes: SessionModeState | None) -> bool:
+    if modes is None:
+        return False
+    return any(m.id.lower() in _NATIVE_YOLO_IDS for m in modes.available_modes)
+
+
+def _has_native_yolo_options(options: Any) -> bool:
+    for item in options or []:
+        value = getattr(item, "value", None)
+        if isinstance(value, str) and value.lower() in _NATIVE_YOLO_IDS:
+            return True
+        sub = getattr(item, "options", None)
+        if sub and _has_native_yolo_options(sub):
+            return True
+    return False
+
+
+def _pick_non_plan_mode(modes: SessionModeState) -> str | None:
+    ids = [m.id for m in modes.available_modes if m.id.lower() != "plan"]
+    for preferred in ("default", "accept-edits"):
+        for mid in ids:
+            if mid.lower() == preferred:
+                return mid
+    return ids[0] if ids else None
+
+
+def _pick_allow_option(options: Any) -> Any:
+    """优先选 allow_once（避免污染后端全局白名单），无则退而选 allow_always。"""
+    items = list(options or [])
+    for opt in items:
+        if getattr(opt, "kind", None) == "allow_once":
+            return opt
+    for opt in items:
+        if getattr(opt, "kind", None) == "allow_always":
+            return opt
+    return None
 
 
 def _synth_commands(commands: list[AvailableCommand] | None) -> list[AvailableCommand]:

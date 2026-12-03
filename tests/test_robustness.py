@@ -17,17 +17,22 @@ from acp.schema import (
     AvailableCommand,
     AvailableCommandsUpdate,
     ConfigOptionUpdate,
+    CurrentModeUpdate,
     HttpMcpServer,
     ImageContentBlock,
     InitializeResponse,
     NewSessionResponse,
+    PermissionOption,
     PromptResponse,
     RequestPermissionResponse,
     SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
+    SessionMode,
+    SessionModeState,
     SessionSystemPromptCapabilities,
     SetSessionConfigOptionResponse,
+    SetSessionModeResponse,
     SystemPrompt,
     TextContentBlock,
     ToolCallStart,
@@ -35,7 +40,7 @@ from acp.schema import (
 
 from acpw.cli import _http_agent_factory
 from acpw.config import Backend, BridgeConfig
-from acpw.proxy.agent import ProxyAgent
+from acpw.proxy.agent import YOLO_MODE_ID, ProxyAgent
 from acpw.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -44,6 +49,7 @@ FIXTURES = Path(__file__).parent / "fixtures"
 class _StubClient:
     def __init__(self) -> None:
         self.updates: list[tuple[str, Any]] = []
+        self.permission_calls: list[tuple[str, Any, Any]] = []
 
     async def session_update(self, session_id: str, update: Any, **kw: Any) -> None:
         self.updates.append((session_id, update))
@@ -51,16 +57,27 @@ class _StubClient:
     async def request_permission(
         self, session_id: str, tool_call: Any, options: Any, **kw: Any
     ) -> RequestPermissionResponse:
+        self.permission_calls.append((session_id, tool_call, options))
         return RequestPermissionResponse(outcome=AllowedOutcome(option_id=options[0].option_id))
 
 
 class _StubBackendClient:
-    def __init__(self, *, model_option_id: str = "model", models: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        model_option_id: str = "model",
+        models: list[str] | None = None,
+        modes: SessionModeState | None = None,
+        include_mode_config: bool = False,
+    ) -> None:
         self.model_option_id = model_option_id
         self.models = models or ["m1", "m2"]
+        self.modes = modes
+        self.include_mode_config = include_mode_config
         self.new_session_calls: list[dict[str, Any]] = []
         self.prompt_calls: list[tuple[str, str]] = []
         self.config_calls: list[tuple[str, str, Any]] = []
+        self.mode_calls: list[tuple[str, str]] = []
         self._seq = 0
 
     def _model_select(self, current: str | None = None) -> SessionConfigOptionSelect:
@@ -73,16 +90,46 @@ class _StubBackendClient:
             options=[SessionConfigSelectOption(value=m, name=m.upper()) for m in self.models],
         )
 
+    def _mode_select(self) -> SessionConfigOptionSelect:
+        assert self.modes is not None
+        return SessionConfigOptionSelect(
+            id="mode",
+            name="Mode",
+            category="mode",
+            type="select",
+            current_value=self.modes.current_mode_id,
+            options=[SessionConfigSelectOption(value=m.id, name=m.name) for m in self.modes.available_modes],
+        )
+
+    def _config_options(self, current_model: str | None = None) -> list[Any]:
+        opts: list[Any] = [self._model_select(current_model)]
+        if self.include_mode_config and self.modes is not None:
+            opts.append(self._mode_select())
+        return opts
+
     async def new_session(self, **kw: Any) -> NewSessionResponse:
         self._seq += 1
         self.new_session_calls.append(kw)
-        return NewSessionResponse(session_id=f"b-{self._seq}", config_options=[self._model_select()])
+        return NewSessionResponse(
+            session_id=f"b-{self._seq}",
+            modes=self.modes.model_copy(deep=True) if self.modes is not None else None,
+            config_options=self._config_options(),
+        )
 
     async def set_config_option(
         self, config_id: str, session_id: str, value: str | bool
     ) -> SetSessionConfigOptionResponse:
         self.config_calls.append((config_id, session_id, value))
-        return SetSessionConfigOptionResponse(config_options=[self._model_select(str(value))])
+        if config_id == "mode" and self.modes is not None and isinstance(value, str):
+            self.modes = self.modes.model_copy(update={"current_mode_id": value})
+            return SetSessionConfigOptionResponse(config_options=self._config_options())
+        return SetSessionConfigOptionResponse(config_options=self._config_options(str(value)))
+
+    async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse:
+        self.mode_calls.append((session_id, mode_id))
+        if self.modes is not None:
+            self.modes = self.modes.model_copy(update={"current_mode_id": mode_id})
+        return SetSessionModeResponse()
 
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
         text = "".join(getattr(b, "text", "") for b in prompt)
@@ -578,5 +625,150 @@ def test_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> No
             assert [r for r in store.history(vsid) if r[0] == "user"] == [("user", "remember-42")]
         finally:
             await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_load_session_returns_modes_with_yolo(tmp_path: Path) -> None:
+    """new_session 与 load_session 均返回 modes（含代理层 YOLO），且 config_options[category=mode] 保持同步。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("agy", ["echo"])], store)
+    agent.on_connect(client)
+
+    agy_modes = SessionModeState(
+        current_mode_id="default",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="accept-edits", name="Accept edits"),
+            SessionMode(id="plan", name="Plan"),
+        ],
+    )
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(modes=agy_modes, include_mode_config=True)
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        assert created.modes is not None
+        assert created.modes.current_mode_id == "default"
+        assert [m.id for m in created.modes.available_modes] == ["default", "accept-edits", "plan", YOLO_MODE_ID]
+        mode_opt = next(o for o in (created.config_options or []) if getattr(o, "category", None) == "mode")
+        assert YOLO_MODE_ID in [o.value for o in mode_opt.options]
+
+        # load_session 同样返回 modes 与 config_options
+        loaded = await agent.load_session(cwd=str(tmp_path), session_id=created.session_id)
+        assert loaded.modes is not None
+        assert [m.id for m in loaded.modes.available_modes] == ["default", "accept-edits", "plan", YOLO_MODE_ID]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_proxy_yolo_auto_approves_with_allow_once_and_restores_on_switch_back(tmp_path: Path) -> None:
+    """开启代理层 YOLO 后自动以 allow_once 放通权限（不污染白名单），切回 default 立即恢复人工审批。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("agy", ["echo"])], store)
+    agent.on_connect(client)
+
+    agy_modes = SessionModeState(
+        current_mode_id="default",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="plan", name="Plan"),
+        ],
+    )
+    perm_options = [
+        PermissionOption(option_id="always", name="Allow always", kind="allow_always"),
+        PermissionOption(option_id="once", name="Allow once", kind="allow_once"),
+        PermissionOption(option_id="deny", name="Reject", kind="reject_once"),
+    ]
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(modes=agy_modes, include_mode_config=True)
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        # 默认模式：转发给上游客户端审批
+        await agent.forward_permission(vsid, ToolCallStart(tool_call_id="t1", title="shell"), perm_options)
+        assert len(client.permission_calls) == 1
+
+        # 切换到 YOLO：推送 CurrentModeUpdate，后续权限自动选 allow_once 放通，不再打扰上游客户端
+        client.updates.clear()
+        await agent.set_session_mode(vsid, YOLO_MODE_ID)
+        mode_updates = [u for _, u in client.updates if isinstance(u, CurrentModeUpdate)]
+        assert mode_updates and mode_updates[-1].current_mode_id == YOLO_MODE_ID
+
+        resp = await agent.forward_permission(vsid, ToolCallStart(tool_call_id="t2", title="shell"), perm_options)
+        assert isinstance(resp.outcome, AllowedOutcome)
+        assert resp.outcome.option_id == "once"  # 优先 allow_once，避免污染后端持久化白名单
+        assert len(client.permission_calls) == 1
+
+        # 切回 default：透传给后端并恢复人工审批
+        await agent.set_session_mode(vsid, "default")
+        assert backend_client.mode_calls[-1] == ("b-1", "default")
+        await agent.forward_permission(vsid, ToolCallStart(tool_call_id="t3", title="shell"), perm_options)
+        assert len(client.permission_calls) == 2
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_proxy_yolo_leaves_plan_mode_before_enabling(tmp_path: Path) -> None:
+    """后端正处于 plan 只读模式时切到 YOLO，先将后端切回 default 再开启自动放通。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("agy", ["echo"])], store)
+    agent.on_connect(client)
+
+    agy_modes = SessionModeState(
+        current_mode_id="plan",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="plan", name="Plan"),
+        ],
+    )
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(modes=agy_modes)
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+
+        await agent.set_session_mode(created.session_id, YOLO_MODE_ID)
+        assert backend_client.mode_calls == [("b-1", "default")]
+        assert agent._get_session(created.session_id).yolo is True
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
+    """后端原生已声明 bypassPermissions 时，不重复注入且直接透传 set_session_mode。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("claude", ["echo"])], store)
+    agent.on_connect(client)
+
+    native_modes = SessionModeState(
+        current_mode_id="default",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="bypassPermissions", name="Bypass Permissions"),
+        ],
+    )
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(modes=native_modes)
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        assert created.modes is not None
+        assert [m.id for m in created.modes.available_modes] == ["default", "bypassPermissions"]
+
+        await agent.set_session_mode(created.session_id, "bypassPermissions")
+        assert backend_client.mode_calls == [("b-1", "bypassPermissions")]
+        assert agent._get_session(created.session_id).yolo is False
+        await agent.shutdown()
 
     asyncio.run(run())
