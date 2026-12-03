@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
@@ -12,6 +13,9 @@ from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
     AuthenticateResponse,
+    AvailableCommand,
+    AvailableCommandInput,
+    AvailableCommandsUpdate,
     ClientCapabilities,
     ClientSessionCapabilities,
     CompactionCapabilities,
@@ -35,6 +39,9 @@ from acp.schema import (
     SetSessionTitleResponse,
     SystemPrompt,
     TextContentBlock,
+    ToolCallProgress,
+    ToolCallStart,
+    UnstructuredCommandInput,
     UserMessageChunk,
 )
 
@@ -53,6 +60,23 @@ HANDOFF_HEADER = (
 )
 PROBE_FAILURE_BACKOFF = 60.0
 
+MODEL_COMMAND = AvailableCommand(
+    name="model",
+    description="查看可用模型或切换后端/模型（用法: /model 或 /model <序号|后端名|后端/模型|关键词>）",
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[index | backend | backend/model]")),
+)
+_MODEL_CMD_RE = re.compile(r"^/model(?:\s+(.*))?$", re.IGNORECASE)
+_MODEL_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
+
+
+@dataclass(frozen=True)
+class _ModelEntry:
+    index: int
+    backend: str
+    raw_model: str
+    full_value: str
+    label: str
+
 
 @dataclass
 class _Session:
@@ -64,12 +88,14 @@ class _Session:
     turn: int = 0
     needs_rebuild: bool = False
     busy: bool = False
+    commands_sent: bool = False
     additional_directories: list[str] | None = None
     mcp_servers: Any = None
     system_prompt: Any = None
     pending_system_prompt: str | None = None
     perm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     assistant_buf: list[str] = field(default_factory=list)
+    pending_break: bool = False
 
 
 class ProxyAgent:
@@ -98,6 +124,7 @@ class ProxyAgent:
         self._probe_failed: dict[str, float] = {}
         self._bridges = BridgePool()
         self._backend_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._closed = False
 
     def on_connect(self, conn: Any) -> None:
@@ -167,6 +194,7 @@ class ProxyAgent:
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
         await self._probe_missing(cwd)
+        self._schedule_commands_update(vsid)
         return NewSessionResponse(
             session_id=vsid,
             modes=created.modes,
@@ -208,6 +236,7 @@ class ProxyAgent:
                     summary=[TextContentBlock(text=summary)] if summary else None,
                 )
                 await self._client.session_update(session_id, update)
+        self._schedule_commands_update(session_id)
         log(f"load_session {session_id} replayed from store")
         return LoadSessionResponse(config_options=self._synth_options(session_id, None))
 
@@ -216,7 +245,12 @@ class ProxyAgent:
         if sess.busy:
             raise RequestError(-32000, "该会话上一轮尚未结束")
 
-        text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
+        raw_text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
+        cmd_handled = await self._maybe_handle_model_command(session_id, raw_text)
+        if cmd_handled:
+            return PromptResponse(stop_reason="end_turn")
+
+        stored_text = _prompt_text(prompt)
         turn = max(sess.turn, self._store.last_turn(session_id)) + 1
         sess.turn = turn
         sess.busy = True
@@ -224,7 +258,7 @@ class ProxyAgent:
             try:
                 # 先确保会话已建立（必要时交接此前历史），再把本轮消息落库，避免当前指令在交接中被重复注入
                 await self._ensure_session(session_id)
-                self._store.add_message(session_id, turn, "user", text)
+                self._store.add_message(session_id, turn, "user", stored_text)
                 self._store.touch(session_id, self._name, os.getpid())
                 backend = self._require_backend()
                 assert sess.bsid is not None
@@ -311,6 +345,9 @@ class ProxyAgent:
             if self._closed:
                 return
             self._closed = True
+            for task in list(self._bg_tasks):
+                task.cancel()
+            self._bg_tasks.clear()
             for sess in self._sessions.values():
                 self._flush_assistant(sess)
             await self._bridges.close_all()
@@ -346,10 +383,28 @@ class ProxyAgent:
                 vsid, ConfigOptionUpdate(config_options=self._synth_options(vsid, update.config_options))
             )
             return
+        elif isinstance(update, AvailableCommandsUpdate):
+            if sess is not None:
+                sess.commands_sent = True
+            await self._client.session_update(
+                vsid, AvailableCommandsUpdate(available_commands=_synth_commands(update.available_commands))
+            )
+            return
+        elif isinstance(update, (ToolCallStart, ToolCallProgress)):
+            if sess is not None and sess.assistant_buf:
+                sess.pending_break = True
         elif isinstance(update, AgentMessageChunk):
             text = getattr(update.content, "text", "") or ""
             if text:
                 if sess is not None:
+                    if sess.pending_break:
+                        sess.pending_break = False
+                        if (
+                            sess.assistant_buf
+                            and not sess.assistant_buf[-1].endswith("\n")
+                            and not text.startswith("\n")
+                        ):
+                            sess.assistant_buf.append("\n\n")
                     sess.assistant_buf.append(text)
                 else:
                     self._store.add_message(vsid, self._store.last_turn(vsid), "assistant", text)
@@ -372,6 +427,192 @@ class ProxyAgent:
         finally:
             if task is not None:
                 sess.perm_tasks.discard(task)
+
+    # ---- /model 斜杠命令 ----
+
+    def _schedule_commands_update(self, vsid: str) -> None:
+        """在 new_session / load_session 返回后异步声明 /model 命令；若后端已推送则不覆盖。"""
+        if self._client is None or self._closed:
+            return
+        sess = self._sessions.get(vsid)
+        if sess is None or sess.commands_sent:
+            return
+
+        async def _send() -> None:
+            await asyncio.sleep(0)
+            if self._closed or self._client is None:
+                return
+            current = self._sessions.get(vsid)
+            if current is None or current.commands_sent:
+                return
+            current.commands_sent = True
+            try:
+                await self._client.session_update(
+                    vsid, AvailableCommandsUpdate(available_commands=_synth_commands(None))
+                )
+            except Exception:
+                pass
+
+        task = asyncio.create_task(_send())
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    def _model_entries(self, vsid: str) -> tuple[list[_ModelEntry], str | None]:
+        agg = self._aggregate(vsid)
+        if agg is None:
+            return [], None
+        entries: list[_ModelEntry] = []
+        for idx, opt in enumerate(agg.options, start=1):
+            backend_name, raw = split_model(opt.value)
+            bname = backend_name or self._name
+            entries.append(
+                _ModelEntry(
+                    index=idx,
+                    backend=bname,
+                    raw_model=raw,
+                    full_value=opt.value,
+                    label=opt.name or opt.value,
+                )
+            )
+        return entries, agg.current_value
+
+    def _default_entry_for_backend(
+        self, vsid: str, backend_name: str, entries: list[_ModelEntry]
+    ) -> _ModelEntry | None:
+        by_backend = [e for e in entries if e.backend == backend_name]
+        if not by_backend:
+            return None
+        chosen = self._store.model_choice(vsid, backend_name)
+        if chosen:
+            for e in by_backend:
+                if e.raw_model == chosen:
+                    return e
+        catalog = self._store.cached_models(backend_name, ttl=None) or {}
+        fallback = catalog.get("current")
+        if fallback:
+            for e in by_backend:
+                if e.raw_model == fallback:
+                    return e
+        return by_backend[0]
+
+    def _resolve_model_target(
+        self, vsid: str, arg: str, entries: list[_ModelEntry]
+    ) -> tuple[_ModelEntry | None, list[_ModelEntry]]:
+        """解析 /model 参数：支持序号、完整值、后端名、纯模型 ID 与不区分大小写子串。"""
+        q = arg.strip()
+        ql = q.lower()
+
+        if q.isdigit():
+            idx = int(q)
+            if 1 <= idx <= len(entries):
+                return entries[idx - 1], []
+            return None, []
+
+        for e in entries:
+            if e.full_value.lower() == ql:
+                return e, []
+
+        # 精确匹配后端名 → 一键切换到该后端（沿用上次模型或默认模型）
+        for bname in self._backends:
+            if bname.lower() == ql:
+                chosen = self._default_entry_for_backend(vsid, bname, entries)
+                if chosen is not None:
+                    return chosen, []
+
+        raw_exact = [e for e in entries if e.raw_model.lower() == ql]
+        if len(raw_exact) == 1:
+            return raw_exact[0], []
+        if len(raw_exact) > 1:
+            return None, raw_exact
+
+        fuzzy = [e for e in entries if ql in e.full_value.lower() or ql in e.label.lower()]
+        if len(fuzzy) == 1:
+            return fuzzy[0], []
+        return None, fuzzy
+
+    def _format_model_list(
+        self, entries: list[_ModelEntry], current: str | None, *, header: str | None = None
+    ) -> str:
+        lines: list[str] = []
+        if header:
+            lines.append(header)
+        elif current:
+            lines.append(f"当前模型: {current}")
+        grouped: dict[str, list[_ModelEntry]] = {}
+        for e in entries:
+            grouped.setdefault(e.backend, []).append(e)
+        for bname, items in grouped.items():
+            lines.append(f"\n[{bname}]")
+            for e in items:
+                mark = "*" if e.full_value == current else " "
+                suffix = f" ({e.label})" if e.label != e.full_value else ""
+                lines.append(f"{mark} {e.index}. {e.full_value}{suffix}")
+        lines.append("\n切换用法: /model <序号 | 后端名 | 后端/模型 | 关键词>")
+        return "\n".join(lines)
+
+    async def _maybe_handle_model_command(self, session_id: str, text: str) -> bool:
+        parsed = _parse_model_command(text)
+        if parsed is None:
+            return False
+        arg = parsed
+        is_token = bool(arg) and bool(_MODEL_ARG_TOKEN_RE.match(arg))
+
+        sess = self._get_session(session_id)
+        try:
+            await self._ensure_session(session_id)
+        except Exception as exc:
+            if arg and not is_token:
+                return False
+            await self._notify(session_id, f"无法获取模型列表：{exc}")
+            return True
+
+        await self._probe_missing(sess.cwd)
+        entries, current = self._model_entries(session_id)
+
+        if not arg:
+            if not entries:
+                await self._notify(session_id, "当前没有可用的模型列表。")
+            else:
+                await self._notify(session_id, self._format_model_list(entries, current))
+            return True
+
+        target, candidates = self._resolve_model_target(session_id, arg, entries)
+        if target is None and not candidates:
+            # 非标识符形式的自然语言（如 "/model 这个命令是怎么实现的？"）且不匹配任何模型时，放行给 LLM
+            if not is_token:
+                return False
+            if not entries:
+                await self._notify(session_id, "当前没有可用的模型列表。")
+            elif arg.isdigit():
+                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /model 查看列表。")
+            else:
+                await self._notify(session_id, f"未找到匹配的模型或后端: {arg}\n发送 /model 查看可用列表。")
+            return True
+
+        if target is None:
+            header = f"匹配到多个模型（{arg}），请用序号或完整名称指定:"
+            await self._notify(session_id, self._format_model_list(candidates, current, header=header))
+            return True
+
+        if target.full_value == current:
+            await self._notify(session_id, f"当前已经是 {target.full_value}，无需切换。")
+            return True
+
+        switched_backend = target.backend != self._name
+        try:
+            resp = await self.set_config_option(self._model_id(self._name), session_id, target.full_value)
+        except Exception as exc:
+            await self._notify(session_id, f"切换到 {target.full_value} 失败: {exc}")
+            return True
+
+        if self._client is not None:
+            with contextlib.suppress(Exception):
+                await self._client.session_update(
+                    session_id, ConfigOptionUpdate(config_options=resp.config_options)
+                )
+        extra = "（已切换后端并交接上下文）" if switched_backend else ""
+        await self._notify(session_id, f"已切换到 {target.full_value}{extra}")
+        return True
 
     # ---- 内部 ----
 
@@ -405,6 +646,7 @@ class ProxyAgent:
         return sess
 
     def _flush_assistant(self, sess: _Session) -> None:
+        sess.pending_break = False
         if not sess.assistant_buf:
             return
         text = "".join(sess.assistant_buf)
@@ -810,6 +1052,54 @@ class ProxyAgent:
                 task.cancel()
                 with contextlib.suppress(BaseException):
                     await task
+
+
+def _synth_commands(commands: list[AvailableCommand] | None) -> list[AvailableCommand]:
+    rest = [c for c in (commands or []) if c.name != MODEL_COMMAND.name]
+    return [MODEL_COMMAND, *rest]
+
+
+def _parse_model_command(text: str) -> str | None:
+    """只看首行，既能穿透客户端追加在尾部的上下文后缀，又保留参数文本给后续匹配判断。"""
+    stripped = text.lstrip()
+    if not stripped:
+        return None
+    first_line = stripped.splitlines()[0].strip()
+    m = _MODEL_CMD_RE.match(first_line)
+    if not m:
+        return None
+    return (m.group(1) or "").strip()
+
+
+def _prompt_text(blocks: list[Any]) -> str:
+    """提取用户消息落库文本，为图片/音频/资源等非文本块保留简短占位符。"""
+    parts: list[str] = []
+    for block in blocks:
+        kind = getattr(block, "type", None)
+        if kind == "text":
+            text = getattr(block, "text", "") or ""
+            if text:
+                parts.append(text)
+            continue
+        if kind == "image":
+            tag = "[image]"
+        elif kind == "audio":
+            tag = "[audio]"
+        elif kind == "resource_link":
+            ref = getattr(block, "name", None) or getattr(block, "uri", None)
+            tag = f"[resource: {ref}]" if ref else "[resource]"
+        elif kind == "resource":
+            res = getattr(block, "resource", None)
+            uri = getattr(res, "uri", None) if res is not None else None
+            tag = f"[resource: {uri}]" if uri else "[resource]"
+        elif kind:
+            tag = f"[{kind}]"
+        else:
+            continue
+        if parts and not parts[-1].endswith(("\n", " ")):
+            parts.append("\n")
+        parts.append(tag)
+    return "".join(parts)
 
 
 def _bridge_system_prompt(bridge_name: str) -> str:

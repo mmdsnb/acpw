@@ -13,10 +13,16 @@ from acp.exceptions import RequestError
 from acp.schema import (
     AgentCapabilities,
     AgentMessageChunk,
+    AllowedOutcome,
+    AvailableCommand,
+    AvailableCommandsUpdate,
+    ConfigOptionUpdate,
     HttpMcpServer,
+    ImageContentBlock,
     InitializeResponse,
     NewSessionResponse,
     PromptResponse,
+    RequestPermissionResponse,
     SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
@@ -24,6 +30,7 @@ from acp.schema import (
     SetSessionConfigOptionResponse,
     SystemPrompt,
     TextContentBlock,
+    ToolCallStart,
 )
 
 from acpw.cli import _http_agent_factory
@@ -40,6 +47,11 @@ class _StubClient:
 
     async def session_update(self, session_id: str, update: Any, **kw: Any) -> None:
         self.updates.append((session_id, update))
+
+    async def request_permission(
+        self, session_id: str, tool_call: Any, options: Any, **kw: Any
+    ) -> RequestPermissionResponse:
+        return RequestPermissionResponse(outcome=AllowedOutcome(option_id=options[0].option_id))
 
 
 class _StubBackendClient:
@@ -199,6 +211,54 @@ def test_assistant_chunks_buffered_into_single_row(tmp_path: Path) -> None:
         assert store.history("acpw-1") == []
         agent._flush_assistant(sess)
         assert store.history("acpw-1") == [("assistant", "hello world")]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_assistant_tool_call_inserts_paragraph_break(tmp_path: Path) -> None:
+    """同一轮中“先说话 → 调工具 → 再说话”在落库时自动用空行分隔，避免两段文字粘连。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
+    agent.on_connect(client)
+
+    async def run() -> None:
+        sess = agent._get_session("acpw-1", cwd=str(tmp_path))
+        agent._bind(sess, "b-1")
+        sess.turn = 1
+        await agent.forward_update("b-1", AgentMessageChunk(content=TextContentBlock(text="我先查一下代码。")))
+        await agent.forward_update("b-1", ToolCallStart(tool_call_id="tc-1", title="read"))
+        await agent.forward_update("b-1", ToolCallStart(tool_call_id="tc-2", title="read"))
+        await agent.forward_update("b-1", AgentMessageChunk(content=TextContentBlock(text="查完了。")))
+        # 尾部若再有工具调用且无后续文本，不应留下多余尾部空行
+        await agent.forward_update("b-1", ToolCallStart(tool_call_id="tc-3", title="read"))
+        agent._flush_assistant(sess)
+        assert store.history("acpw-1") == [("assistant", "我先查一下代码。\n\n查完了。")]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_prompt_preserves_image_placeholder_in_store(tmp_path: Path) -> None:
+    """包含图片等非文本块的用户消息落库时保留简短占位，避免纯图片存为空串或丢失语义。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
+    agent.on_connect(_StubClient())
+
+    async def run() -> None:
+        backend_client = _StubBackendClient()
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        img = ImageContentBlock(data="AAAA", mime_type="image/png")
+
+        await agent.prompt(created.session_id, [TextContentBlock(text="你能看到图片么"), img])
+        await agent.prompt(created.session_id, [img])
+
+        assert store.history(created.session_id) == [
+            ("user", "你能看到图片么\n[image]"),
+            ("user", "[image]"),
+        ]
         await agent.shutdown()
 
     asyncio.run(run())
@@ -396,5 +456,127 @@ def test_system_prompt_fallback_for_unsupported_backend_does_not_pollute_store(t
         assert backend_client.prompt_calls[1][1] == "second"
         assert store.history(created.session_id) == [("user", "hello"), ("user", "second")]
         await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_model_command_advertised_and_merged_with_backend_commands(tmp_path: Path) -> None:
+    """new_session 后推送 /model 声明，且后端发 AvailableCommandsUpdate 时合并并由 ACPW 接管 model。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
+    agent.on_connect(client)
+
+    async def run() -> None:
+        backend_client = _StubBackendClient()
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 1
+        assert [c.name for c in cmd_updates[0].available_commands] == ["model"]
+
+        sess = agent._get_session(created.session_id)
+        assert sess.bsid is not None
+        await agent.forward_update(
+            sess.bsid,
+            AvailableCommandsUpdate(
+                available_commands=[
+                    AvailableCommand(name="model", description="backend native"),
+                    AvailableCommand(name="compact", description="compact history"),
+                ]
+            ),
+        )
+        cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 2
+        merged = cmd_updates[-1].available_commands
+        assert [c.name for c in merged] == ["model", "compact"]
+        assert "切换后端/模型" in merged[0].description
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
+    """验证 /model 列出与按序号切换、穿透尾部后缀、不污染历史、且不拦截 /models 与自然语言。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
+    agent.on_connect(client)
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(models=["provider/m1", "provider/m2"])
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        client.updates.clear()
+
+        # 带客户端附加多行后缀的 /model 仍可列出模型
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/model\n\n当前时间是 2026-12-03")])
+        assert resp.stop_reason == "end_turn"
+        assert backend_client.prompt_calls == []
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "* 1. a/provider/m1" in msg
+        assert "  2. a/provider/m2" in msg
+
+        # 按序号切换同后端模型，推送 ConfigOptionUpdate 且不写入历史
+        client.updates.clear()
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/model 2\n\n尾部提示词")])
+        assert resp.stop_reason == "end_turn"
+        assert backend_client.config_calls[-1] == ("model", "b-1", "provider/m2")
+        assert any(isinstance(u, ConfigOptionUpdate) for _, u in client.updates)
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "已切换到 a/provider/m2" in msg
+        assert store.history(vsid) == []
+
+        # 拼错英文模型名 → 拦截并提示未找到
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/model unknown-xyz")])
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "未找到匹配的模型或后端" in msg
+        assert backend_client.prompt_calls == []
+
+        # /models 不拦截，中文自然语言提问也不拦截 → 正常放行给后端
+        await agent.prompt(vsid, [TextContentBlock(text="/models")])
+        await agent.prompt(vsid, [TextContentBlock(text="/model 这个命令是怎么实现的？")])
+        assert len(backend_client.prompt_calls) == 2
+        assert backend_client.prompt_calls[0][1] == "/models"
+        assert "是怎么实现的" in backend_client.prompt_calls[1][1]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> None:
+    """使用真实子进程后端验证 `/model <后端名>` 一键切换后端并交接上下文。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    echo = [sys.executable, str(FIXTURES / "echo_agent.py")]
+    agent = ProxyAgent([Backend("alpha", echo), Backend("beta", echo)], store, backend_name="alpha")
+    agent.on_connect(client)
+
+    async def run() -> None:
+        try:
+            await agent.initialize(protocol_version=PROTOCOL_VERSION)
+            created = await agent.new_session(cwd=str(tmp_path))
+            vsid = created.session_id
+            await agent.prompt(vsid, [TextContentBlock(text="remember-42")])
+            client.updates.clear()
+
+            # 只输入后端名 `/model beta` 直接切到 beta 后端
+            resp = await agent.prompt(vsid, [TextContentBlock(text="/model beta")])
+            assert resp.stop_reason == "end_turn"
+            assert agent._name == "beta"
+            reply = "".join(u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk))
+            assert "已切换到 beta/" in reply
+            assert "已切换后端并交接上下文" in reply
+            assert any(isinstance(u, ConfigOptionUpdate) for _, u in client.updates)
+
+            # 确认历史未被 `/model beta` 污染
+            assert [r for r in store.history(vsid) if r[0] == "user"] == [("user", "remember-42")]
+        finally:
+            await agent.shutdown()
 
     asyncio.run(run())
