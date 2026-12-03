@@ -1,0 +1,319 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
+from acp.schema import (
+    CreateTerminalResponse,
+    ReadTextFileResponse,
+    TerminalExitStatus,
+    TerminalOutputResponse,
+    WaitForTerminalExitResponse,
+)
+
+from acpw.bridge import AcpBridgeDelegate, Bridge
+from acpw.config import BridgeConfig
+
+
+def _post(url: str, payload: dict[str, Any] | list[Any]) -> tuple[int, bytes]:
+    req = Request(url, data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read()
+    except HTTPError as err:
+        return err.code, err.read()
+
+
+class _FakeAcpClient:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    async def read_text_file(
+        self, session_id: str, path: str, line: int | None = None, limit: int | None = None, **kw: Any
+    ) -> ReadTextFileResponse:
+        self.calls.append(("read_text_file", (session_id, path, line, limit)))
+        return ReadTextFileResponse(content=f"acp-read:{session_id}:{path}:{line}:{limit}")
+
+    async def write_text_file(self, session_id: str, path: str, content: str, **kw: Any) -> None:
+        self.calls.append(("write_text_file", (session_id, path, content)))
+
+    async def create_terminal(
+        self,
+        session_id: str,
+        command: str,
+        args: list[str] | None = None,
+        cwd: str | None = None,
+        output_byte_limit: int | None = None,
+        **kw: Any,
+    ) -> CreateTerminalResponse:
+        self.calls.append(("create_terminal", (session_id, command, args, cwd)))
+        return CreateTerminalResponse(terminal_id="term-1")
+
+    async def wait_for_terminal_exit(self, session_id: str, terminal_id: str, **kw: Any) -> WaitForTerminalExitResponse:
+        self.calls.append(("wait_for_terminal_exit", (session_id, terminal_id)))
+        return WaitForTerminalExitResponse(exit_code=0)
+
+    async def terminal_output(self, session_id: str, terminal_id: str, **kw: Any) -> TerminalOutputResponse:
+        self.calls.append(("terminal_output", (session_id, terminal_id)))
+        return TerminalOutputResponse(
+            output="hello from acp terminal",
+            truncated=False,
+            exit_status=TerminalExitStatus(exit_code=0),
+        )
+
+    async def release_terminal(self, session_id: str, terminal_id: str, **kw: Any) -> None:
+        self.calls.append(("release_terminal", (session_id, terminal_id)))
+
+
+def test_bridge_requires_valid_token() -> None:
+    async def run() -> None:
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"))
+        try:
+            url = await bridge.local_url("acpw-1")
+            base = url.rsplit("/", 1)[0]
+
+            # 错误 token 拒绝访问
+            code, _ = await asyncio.to_thread(
+                _post, f"{base}/wrong-token", {"jsonrpc": "2.0", "id": 1, "method": "ping"}
+            )
+            assert code == 401
+
+            # 正确 token 放行
+            code, body = await asyncio.to_thread(_post, url, {"jsonrpc": "2.0", "id": 1, "method": "ping"})
+            assert code == 200
+            assert json.loads(body)["result"] == {}
+
+            # 通知返回 202
+            code, _ = await asyncio.to_thread(_post, url, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+            assert code == 202
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_delegates_to_upstream_acp_when_capable() -> None:
+    async def run() -> None:
+        fake = _FakeAcpClient()
+        delegate = AcpBridgeDelegate(client=fake, can_read=True, can_write=True, can_terminal=True)
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"), delegate=delegate)
+        try:
+            url_1 = await bridge.local_url("acpw-1")
+            url_2 = await bridge.local_url("acpw-2")
+            assert url_1 != url_2
+
+            # fs_read -> ACP read_text_file，并正确路由到 acpw-1
+            code, body = await asyncio.to_thread(
+                _post,
+                url_1,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "fs_read", "arguments": {"path": "/tmp/a.txt", "line": 3, "limit": 10}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is False
+            assert res["content"][0]["text"] == "acp-read:acpw-1:/tmp/a.txt:3:10"
+
+            # fs_write -> ACP write_text_file，路由到 acpw-2
+            code, body = await asyncio.to_thread(
+                _post,
+                url_2,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fs_write", "arguments": {"path": "/tmp/b.txt", "content": "hi"}},
+                },
+            )
+            assert code == 200
+            assert json.loads(body)["result"]["isError"] is False
+
+            # shell -> ACP create_terminal / wait / output / release
+            code, body = await asyncio.to_thread(
+                _post,
+                url_1,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "shell", "arguments": {"command": "echo hi", "cwd": "/tmp"}},
+                },
+            )
+            assert code == 200
+            text = json.loads(body)["result"]["content"][0]["text"]
+            assert "exit=0" in text
+            assert "hello from acp terminal" in text
+
+            assert [name for name, _ in fake.calls] == [
+                "read_text_file",
+                "write_text_file",
+                "create_terminal",
+                "wait_for_terminal_exit",
+                "terminal_output",
+                "release_terminal",
+            ]
+            assert fake.calls[1][1] == ("acpw-2", "/tmp/b.txt", "hi")
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_local_fallback_and_shell_timeout(tmp_path: Path) -> None:
+    async def run() -> None:
+        # 上游未声明任何能力，全部降级为本机执行
+        delegate = AcpBridgeDelegate(client=None, can_read=False, can_write=False, can_terminal=False)
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"), delegate=delegate)
+        try:
+            url = await bridge.local_url("acpw-1")
+            target = tmp_path / "demo.txt"
+
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "fs_write", "arguments": {"path": str(target), "content": "l1\nl2\nl3\nl4\n"}},
+                },
+            )
+            assert code == 200
+            assert json.loads(body)["result"]["isError"] is False
+
+            # 按行分段读取
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fs_read", "arguments": {"path": str(target), "line": 2, "limit": 2}},
+                },
+            )
+            assert code == 200
+            assert json.loads(body)["result"]["content"][0]["text"] == "l2\nl3\n"
+
+            # fs_list
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "fs_list", "arguments": {"path": str(tmp_path)}},
+                },
+            )
+            assert code == 200
+            assert "file\tdemo.txt" in json.loads(body)["result"]["content"][0]["text"]
+
+            # shell 超时能干净终止并返回 isError=True
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 4,
+                    "method": "tools/call",
+                    "params": {"name": "shell", "arguments": {"command": "sleep 5", "timeout": 1}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is True
+            assert "timed out" in res["content"][0]["text"]
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_initialize_exposes_instructions() -> None:
+    async def run() -> None:
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"))
+        try:
+            url = await bridge.local_url("acpw-1")
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}},
+            )
+            assert code == 200
+            result = json.loads(body)["result"]
+            assert "用户本机" in result["instructions"]
+            assert "确认" in result["instructions"]
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_upstream_approval_timeout_returns_clear_message() -> None:
+    class _SlowAcpClient:
+        async def write_text_file(self, session_id: str, path: str, content: str, **kw: Any) -> None:
+            await asyncio.sleep(5)
+
+    async def run() -> None:
+        delegate = AcpBridgeDelegate(client=_SlowAcpClient(), can_write=True, approval_timeout=0.1)
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"), delegate=delegate)
+        try:
+            url = await bridge.local_url("acpw-1")
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "fs_write", "arguments": {"path": "/tmp/x", "content": "hi"}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is True
+            assert "尚未确认" in res["content"][0]["text"]
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_feeds_watchdog_on_activity() -> None:
+    ticks = 0
+
+    def on_activity() -> None:
+        nonlocal ticks
+        ticks += 1
+
+    async def run() -> None:
+        delegate = AcpBridgeDelegate(client=None, on_activity=on_activity)
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"), delegate=delegate)
+        try:
+            url = await bridge.local_url("acpw-1")
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "shell", "arguments": {"command": "echo ok"}},
+                },
+            )
+            assert code == 200
+            assert json.loads(body)["result"]["isError"] is False
+            assert ticks >= 2
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())

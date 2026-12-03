@@ -8,6 +8,7 @@ from acp import PROTOCOL_VERSION, spawn_agent_process
 from acp.interfaces import Client
 from acp.schema import ClientCapabilities, Implementation
 
+from acpw import __version__
 from acpw.config import Backend
 from acpw.log import log
 
@@ -81,7 +82,7 @@ async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dic
             transport_kwargs={"stderr": None},
         ) as (conn, _proc):
             await conn.initialize(
-                PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="acpw-probe", version="0.0.4")
+                PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="acpw-probe", version=__version__)
             )
             session = await conn.new_session(cwd=cwd)
             data = dump_model(model_option(session.config_options))

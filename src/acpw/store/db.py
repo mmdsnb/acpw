@@ -22,7 +22,9 @@ class Store:
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(path)
+        self._closed = False
         self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.execute("PRAGMA busy_timeout=5000")
         self._db.executescript(
             """
             CREATE TABLE IF NOT EXISTS sessions(
@@ -77,11 +79,21 @@ class Store:
             self._db.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
         self._db.commit()
 
+    def __enter__(self) -> Store:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
     def add_session(self, vsid: str, cwd: str) -> None:
         self._db.execute(
             "INSERT OR IGNORE INTO sessions(vsid, cwd, created_at) VALUES(?,?,?)", (vsid, cwd, time.time())
         )
         self._db.commit()
+
+    def get_cwd(self, vsid: str) -> str | None:
+        row = self._db.execute("SELECT cwd FROM sessions WHERE vsid = ?", (vsid,)).fetchone()
+        return str(row[0]) if row else None
 
     def claim_vsid(self, cwd: str) -> str:
         """分配全局唯一的虚拟会话 id（多连接/多进程共用同一 DB 也不冲突）。"""
@@ -191,7 +203,7 @@ class Store:
     def cache_models(self, backend: str, data: dict[str, Any]) -> None:
         self.set_setting(f"models:{backend}", json.dumps({**data, "ts": time.time()}))
 
-    def cached_models(self, backend: str, ttl: float = 600.0) -> dict[str, Any] | None:
+    def cached_models(self, backend: str, ttl: float | None = 600.0) -> dict[str, Any] | None:
         raw = self.get_setting(f"models:{backend}")
         if not raw:
             return None
@@ -199,7 +211,7 @@ class Store:
             data = json.loads(raw)
         except ValueError:
             return None
-        if time.time() - float(data.get("ts", 0)) > ttl:
+        if ttl is not None and time.time() - float(data.get("ts", 0)) > ttl:
             return None
         return data
 
@@ -258,4 +270,6 @@ class Store:
             return False
 
     def close(self) -> None:
-        self._db.close()
+        if not self._closed:
+            self._closed = True
+            self._db.close()

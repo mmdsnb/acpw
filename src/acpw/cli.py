@@ -185,33 +185,54 @@ def _acp(explicit: str | None, home: str | None) -> int:
     return 0
 
 
+def _http_agent_factory(
+    backends: list[Backend], db_path: Path, backend_name: str, active: set[ProxyAgent]
+) -> Any:
+    """为每个 HTTP/WebSocket 连接创建独立 ProxyAgent，并把连接关闭绑定到 agent.shutdown() 防止泄漏。"""
+
+    def factory(conn: Any) -> Agent:
+        agent = ProxyAgent(backends, Store(db_path), backend_name=backend_name)
+        active.add(agent)
+        orig_close = conn.close
+
+        async def close_and_shutdown() -> None:
+            try:
+                await orig_close()
+            finally:
+                active.discard(agent)
+                try:
+                    await agent.shutdown()
+                except Exception as exc:
+                    log(f"http connection shutdown failed: {exc!r}")
+
+        conn.close = close_and_shutdown
+        return cast(Agent, agent)
+
+    return factory
+
+
 def _http(args: argparse.Namespace) -> int:
     import uvicorn
     from acp.http.asgi import create_asgi_app
 
     if os.environ.get("ACPW_DEBUG"):
         logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)
-    meta = Store(_db_path(args.home))
-    backends = load_backends(config_path())
-    backend = _pick_backend(backends, args.backend, meta.get_setting("last_backend"))
-    meta.set_setting("last_backend", backend.name)
-    meta.close()
+    db = _db_path(args.home)
+    with Store(db) as meta:
+        backends = load_backends(config_path())
+        backend = _pick_backend(backends, args.backend, meta.get_setting("last_backend"))
+        meta.set_setting("last_backend", backend.name)
     log(f"http start: backend {backend.name}: {' '.join(backend.cmd)} on {args.host}:{args.port}")
 
-    agents: list[ProxyAgent] = []
-
-    def factory(_conn: Any) -> Agent:
-        agent = ProxyAgent(backends, Store(_db_path(args.home)), backend_name=backend.name)
-        agents.append(agent)
-        return cast(Agent, agent)
-
-    app = create_asgi_app(factory)
+    active: set[ProxyAgent] = set()
+    app = create_asgi_app(_http_agent_factory(backends, db, backend.name, active))
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     except KeyboardInterrupt:
         return 130
     finally:
-        for agent in agents:
+        for agent in list(active):
+            active.discard(agent)
             try:
                 asyncio.run(agent.shutdown())
             except Exception as exc:  # 关闭阶段尽力而为，不让残留进程阻塞退出
@@ -345,7 +366,11 @@ def _backend(args: argparse.Namespace) -> int:
     path = config_path()
     backends = load_backends(path)
     if args.action == "list":
-        last = Store(_db_path(None)).get_setting("last_backend")
+        db = _db_path(None)
+        last = None
+        if db.exists():
+            with Store(db) as store:
+                last = store.get_setting("last_backend")
         if not backends:
             print(f"(empty) config: {path}")
             return 0
@@ -393,18 +418,18 @@ def _backend(args: argparse.Namespace) -> int:
 
 def _status(home: str | None) -> int:
     db = _db_path(home)
-    store = Store(db)
-    rows = store.activity()
-    if not rows:
-        print(f"no active sessions in {db}")
-        print("sessions appear here once a client connects through `acpw acp`")
-        return 0
-    print(f"{'session':<12} {'backend':<14} {'state':<6} {'last seen':<20} title")
-    for vsid, backend, pid, ts, title in rows:
-        state = "alive" if _alive(pid) else "exited"
-        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
-        label = _preview(title or store.first_user_text(vsid) or "-")
-        print(f"{vsid:<12} {backend:<14} {state:<6} {stamp:<20} {label}")
+    with Store(db) as store:
+        rows = store.activity()
+        if not rows:
+            print(f"no active sessions in {db}")
+            print("sessions appear here once a client connects through `acpw acp`")
+            return 0
+        print(f"{'session':<12} {'backend':<14} {'state':<6} {'last seen':<20} title")
+        for vsid, backend, pid, ts, title in rows:
+            state = "alive" if _alive(pid) else "exited"
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            label = _preview(title or store.first_user_text(vsid) or "-")
+            print(f"{vsid:<12} {backend:<14} {state:<6} {stamp:<20} {label}")
     return 0
 
 
@@ -416,16 +441,15 @@ def _preview(text: str, limit: int = 48) -> str:
 def _clean(args: argparse.Namespace) -> int:
     if args.days < 0:
         raise SystemExit("--days must be >= 0")
-    store = Store(_db_path(args.home))
-    cutoff = time.time() - args.days * 86400
-    gone = [vsid for vsid, _backend, pid, ts, _title in store.activity() if ts < cutoff and not _alive(pid)]
-    if gone:
-        store.purge(gone)
-        note = "" if store.vacuum() else " (vacuum skipped: database busy)"
-        print(f"removed {len(gone)} exited session(s) inactive for more than {args.days} day(s){note}")
-    else:
-        print(f"nothing to clean: no exited sessions older than {args.days} day(s)")
-    store.close()
+    with Store(_db_path(args.home)) as store:
+        cutoff = time.time() - args.days * 86400
+        gone = [vsid for vsid, _backend, pid, ts, _title in store.activity() if ts < cutoff and not _alive(pid)]
+        if gone:
+            store.purge(gone)
+            note = "" if store.vacuum() else " (vacuum skipped: database busy)"
+            print(f"removed {len(gone)} exited session(s) inactive for more than {args.days} day(s){note}")
+        else:
+            print(f"nothing to clean: no exited sessions older than {args.days} day(s)")
     return 0
 
 

@@ -9,6 +9,7 @@ from acp import PROTOCOL_VERSION, spawn_agent_process
 from acp.interfaces import Client
 from acp.schema import ClientCapabilities, Implementation
 
+from acpw import __version__
 from acpw.bridge import Bridge
 from acpw.models import SilentClient, dump_model, model_option, release_session
 
@@ -48,7 +49,7 @@ async def check_command(cmd: list[str], cwd: str = ".", bridge: Bridge | None = 
                 report.bridge = "tunnel failed to start"
             else:
                 mcp_servers = [entry]
-                report.bridge = f"up ({entry.url})"
+                report.bridge = f"up ({bridge.public_url or entry.url})"
         async with spawn_agent_process(
             lambda _c: cast(Client, client),
             *cmd,
@@ -58,7 +59,7 @@ async def check_command(cmd: list[str], cwd: str = ".", bridge: Bridge | None = 
             init = await conn.initialize(
                 PROTOCOL_VERSION,
                 ClientCapabilities(),
-                Implementation(name="acpw-check", version="0.0.4"),
+                Implementation(name="acpw-check", version=__version__),
             )
             report.protocol_version = init.protocol_version
             info = init.agent_info

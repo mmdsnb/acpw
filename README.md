@@ -104,6 +104,8 @@ flowchart LR
 | `ACPW_DEBUG` | 打开 SDK 调试日志（stderr） |
 | `ACPW_REQUEST_TIMEOUT` | 非 prompt 后端请求超时秒数，默认 `120`，超时杀后端 |
 | `ACPW_STALL_TIMEOUT` | turn 内后端静默容忍秒数，默认 `600`，超时杀后端、本轮 `cancelled` |
+| `ACPW_HANDOFF_MAX_CHARS` | 重建/切换时注入的交接文本上限字符数，默认 `120000`，超出截断最旧内容 |
+| `ACPW_BRIDGE_RPC_TIMEOUT` | 桥把工具调用转给客户端能力（含人工审批）的等待秒数，默认 `25` |
 
 后端的 API key 等凭据走后端自身环境变量，ACPW 原样透传环境。
 

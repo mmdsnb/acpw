@@ -1,7 +1,10 @@
-"""进程内 MCP 桥：把本机 fs/shell 通过反向 SSH 隧道暴露给远程后端。
+"""进程内 MCP 桥：通过反向 SSH 隧道向远程后端暴露本机 fs/shell，并优先翻译为上游 ACP 调用。
 
-生命周期跟随宿主进程（acpw）：端口与 URL 只在内存中，凭 process 内的
-HTTP server + `ssh -R 0:...` 子进程持有，不做状态文件。
+设计要点：
+- 生命周期跟随宿主进程（acpw），端口与随机 token 仅存在于内存中，不落状态文件。
+- 每个会话分配独立随机路径 token（/mcp/<token>），同时完成鉴权与 session_id 路由。
+- 上游 ACP 客户端声明了 fs/terminal 能力时，优先翻译为上游的 read_text_file / write_text_file /
+  create_terminal 等反向调用；未声明或协议无对应方法（如 fs_list）时降级为本机执行。
 """
 
 from __future__ import annotations
@@ -9,46 +12,67 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import ctypes
+import itertools
 import json
 import os
 import re
+import secrets
 import signal
-import subprocess
+import socket
 import sys
-import threading
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
+import uvicorn
 from acp.schema import HttpMcpServer
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
 
 from acpw import __version__
-from acpw.config import BridgeConfig
+from acpw.config import Backend, BridgeConfig
 from acpw.log import log
 
 MAX_OUTPUT = 60000
+MAX_BODY_BYTES = 10 * 1024 * 1024
 ALLOCATED = re.compile(r"Allocated port (\d+) for remote forward")
 START_TIMEOUT = 20.0
+DEFAULT_APPROVAL_TIMEOUT = 25.0
+ACTIVITY_HEARTBEAT_INTERVAL = 2.0
+
+BRIDGE_INSTRUCTIONS = (
+    "你正运行在与用户隔离的远端环境中，用户的真实项目文件和终端位于用户本机。"
+    "本 MCP 服务是代理到用户本机环境的工具桥（写文件或执行命令可能会由上游客户端弹窗等待用户确认）。"
+    "读写用户工作区文件或执行用户环境命令时，必须优先使用本服务的 fs_read / fs_write / fs_list / shell，"
+    "不要误用你自身所在远端机器的本地文件或终端工具。"
+    "若工具返回等待用户确认超时或被拒绝，请直接告知用户，不要盲目重试。"
+)
 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "fs_read",
         "description": (
-            "读取用户本机（remote host）上的文本文件，返回文件内容。"
-            "这是用户真实的本地文件系统，用户提到的文件都在这台机器上，"
-            "请优先使用本工具而不是你自己机器上的 read/shell 工具。"
+            "读取用户本机上的文本文件，返回文件内容。"
+            "用户的真实工作区文件位于用户本机，请优先使用本工具而不是你所在远端机器的本地读文件工具。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
-                "path": {"type": "string", "description": "绝对路径"},
-                "limit": {"type": "integer", "description": "最多读取字节数，默认 200000"},
+                "path": {"type": "string", "description": "用户本机上的绝对路径"},
+                "line": {"type": "integer", "description": "可选起始行号（从 1 开始）"},
+                "limit": {"type": "integer", "description": "可选最多读取行数"},
             },
             "required": ["path"],
         },
     },
     {
         "name": "fs_write",
-        "description": "把文本写入用户本机（remote host）上的文件。用户要求修改本地文件时必须使用本工具。",
+        "description": (
+            "把文本写入用户本机上的文件（可能触发客户端人工确认审批）。"
+            "用户要求修改其工作区文件时必须使用本工具。"
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
@@ -57,24 +81,24 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "fs_list",
-        "description": "列出用户本机（remote host）目录内容。",
+        "description": "列出用户本机上的目录内容。",
         "inputSchema": {
             "type": "object",
-            "properties": {"path": {"type": "string", "description": "绝对路径"}},
+            "properties": {"path": {"type": "string", "description": "用户本机上的绝对路径"}},
             "required": ["path"],
         },
     },
     {
         "name": "shell",
         "description": (
-            "在用户本机（remote host）上执行 shell 命令并返回 stdout/stderr/退出码。"
-            "这是用户真实机器的终端，用户要求执行的命令应优先使用本工具，而不是你自己机器上的命令工具。"
+            "在用户本机上执行 shell 命令并返回退出码与输出（可能触发客户端人工确认审批）。"
+            "用户要求在其项目或本机环境执行命令时，必须优先使用本工具而不是你所在远端机器的终端工具。"
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string"},
-                "cwd": {"type": "string", "description": "可选工作目录"},
+                "cwd": {"type": "string", "description": "可选工作目录（用户本机路径）"},
                 "timeout": {"type": "integer", "description": "秒，默认 30"},
             },
             "required": ["command"],
@@ -83,43 +107,221 @@ TOOLS: list[dict[str, Any]] = [
 ]
 
 
+@dataclass(frozen=True)
+class AcpBridgeDelegate:
+    """把远端 MCP 工具调用翻译给上游 ACP 客户端所需的最小能力视图。"""
+
+    client: Any
+    can_read: bool = False
+    can_write: bool = False
+    can_terminal: bool = False
+    on_activity: Callable[[], None] | None = None
+    approval_timeout: float | None = None
+
+
+def _approval_timeout(delegate: AcpBridgeDelegate | None) -> float:
+    if delegate is not None and delegate.approval_timeout is not None:
+        return delegate.approval_timeout
+    return float(os.environ.get("ACPW_BRIDGE_RPC_TIMEOUT", str(DEFAULT_APPROVAL_TIMEOUT)))
+
+
 def _clip(text: str) -> str:
     return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT] + f"\n...[truncated {len(text) - MAX_OUTPUT} chars]"
 
 
-def _call_tool(name: str, args: dict[str, Any]) -> str:
+def _read_local_file(path: str, line: int | None, limit: int | None) -> str:
+    with open(path, encoding="utf-8", errors="replace") as f:
+        if line is None and limit is None:
+            return _clip(f.read(MAX_OUTPUT + 1))
+        start = max(0, (line or 1) - 1)
+        stop = start + limit if limit is not None else None
+        selected = "".join(itertools.islice(f, start, stop))
+        return _clip(selected)
+
+
+def _write_local_file(path: str, content: str) -> str:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return f"wrote {len(content)} chars to {path}"
+
+
+def _list_local_dir(path: str) -> str:
+    rows = []
+    for entry in sorted(os.scandir(path), key=lambda e: e.name):
+        kind = "dir" if entry.is_dir() else "file"
+        size = "" if entry.is_dir() else f" {entry.stat().st_size}"
+        rows.append(f"{kind}\t{entry.name}{size}")
+    return _clip("\n".join(rows) or "(empty)")
+
+
+def _kill_process_tree(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    if sys.platform != "win32":
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(proc.pid, signal.SIGKILL)
+            return
+    with contextlib.suppress(ProcessLookupError):
+        proc.kill()
+
+
+async def _run_local_shell(cmd: str, cwd: str | None, timeout: int) -> str:
+    proc = await asyncio.create_subprocess_shell(
+        cmd,
+        cwd=cwd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=(sys.platform != "win32"),
+    )
+    try:
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError:
+        _kill_process_tree(proc)
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        raise TimeoutError(f"command timed out after {timeout}s") from None
+    except asyncio.CancelledError:
+        _kill_process_tree(proc)
+        with contextlib.suppress(Exception):
+            await proc.wait()
+        raise
+    stdout = stdout_b.decode("utf-8", errors="replace")
+    stderr = stderr_b.decode("utf-8", errors="replace")
+    return _clip(f"exit={proc.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}")
+
+
+async def _await_upstream_rpc(coro: Any, timeout: float, action: str) -> Any:
+    """等待上游 ACP 客户端响应（可能含人工审批）；超时给出明确可理解的未确认提示。"""
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout)
+    except TimeoutError:
+        raise TimeoutError(
+            f"等待上游客户端确认或响应超时（{timeout:.0f}s，操作：{action}；用户可能尚未确认），"
+            "请直接告知用户需要确认，不要自动重复重试"
+        ) from None
+
+
+async def _run_acp_shell(delegate: AcpBridgeDelegate, session_id: str, cmd: str, cwd: str | None, timeout: int) -> str:
+    exe, flag = ("cmd", "/c") if sys.platform == "win32" else ("sh", "-c")
+    rpc_timeout = _approval_timeout(delegate)
+    term = await _await_upstream_rpc(
+        delegate.client.create_terminal(session_id, exe, args=[flag, cmd], cwd=cwd, output_byte_limit=MAX_OUTPUT),
+        rpc_timeout,
+        "shell",
+    )
+    try:
+        timed_out = False
+        exit_res = None
+        try:
+            exit_res = await asyncio.wait_for(
+                delegate.client.wait_for_terminal_exit(session_id, term.terminal_id), timeout=timeout
+            )
+        except TimeoutError:
+            timed_out = True
+            with contextlib.suppress(Exception):
+                await delegate.client.kill_terminal(session_id, term.terminal_id)
+        out = await _await_upstream_rpc(
+            delegate.client.terminal_output(session_id, term.terminal_id), rpc_timeout, "shell output"
+        )
+        if timed_out:
+            return _clip(f"timeout after {timeout}s\noutput:\n{out.output}")
+        code = (
+            exit_res.exit_code
+            if exit_res is not None and exit_res.exit_code is not None
+            else (out.exit_status.exit_code if out.exit_status is not None else None)
+        )
+        return _clip(f"exit={code}\noutput:\n{out.output}")
+    finally:
+        with contextlib.suppress(Exception):
+            await delegate.client.release_terminal(session_id, term.terminal_id)
+
+
+async def _heartbeat(cb: Callable[[], None], interval: float) -> None:
+    while True:
+        await asyncio.sleep(interval)
+        cb()
+
+
+async def _call_tool(
+    name: str,
+    args: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    delegate: AcpBridgeDelegate | None = None,
+) -> str:
     if name == "fs_read":
         path = str(args.get("path", ""))
-        limit = int(args.get("limit") or 200000)
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return _clip(f.read(limit))
+        line = int(args["line"]) if args.get("line") is not None else None
+        limit = int(args["limit"]) if args.get("limit") is not None else None
+        if delegate is not None and session_id is not None and delegate.can_read:
+            resp = await _await_upstream_rpc(
+                delegate.client.read_text_file(session_id, path, line=line, limit=limit),
+                _approval_timeout(delegate),
+                "fs_read",
+            )
+            return _clip(resp.content)
+        return await asyncio.to_thread(_read_local_file, path, line, limit)
+
     if name == "fs_write":
         path = str(args.get("path", ""))
         content = str(args.get("content", ""))
-        parent = os.path.dirname(path)
-        if parent:
-            os.makedirs(parent, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(content)
-        return f"wrote {len(content)} chars to {path}"
+        if delegate is not None and session_id is not None and delegate.can_write:
+            await _await_upstream_rpc(
+                delegate.client.write_text_file(session_id, path, content),
+                _approval_timeout(delegate),
+                "fs_write",
+            )
+            return f"wrote {len(content)} chars to {path}"
+        return await asyncio.to_thread(_write_local_file, path, content)
+
     if name == "fs_list":
         path = str(args.get("path", ""))
-        rows = []
-        for entry in sorted(os.scandir(path), key=lambda e: e.name):
-            kind = "dir" if entry.is_dir() else "file"
-            size = "" if entry.is_dir() else f" {entry.stat().st_size}"
-            rows.append(f"{kind}\t{entry.name}{size}")
-        return _clip("\n".join(rows) or "(empty)")
+        return await asyncio.to_thread(_list_local_dir, path)
+
     if name == "shell":
         cmd = str(args.get("command", ""))
-        cwd = args.get("cwd") or None
-        timeout = int(args.get("timeout") or 30)
-        proc = subprocess.run(cmd, shell=True, cwd=cwd, capture_output=True, text=True, timeout=timeout)
-        return _clip(f"exit={proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        cwd = str(args["cwd"]) if args.get("cwd") else None
+        timeout = max(1, int(args.get("timeout") or 30))
+        if delegate is not None and session_id is not None and delegate.can_terminal:
+            return await _run_acp_shell(delegate, session_id, cmd, cwd, timeout)
+        return await _run_local_shell(cmd, cwd, timeout)
+
     raise ValueError(f"unknown tool {name}")
 
 
-def _handle(msg: dict[str, Any], server_name: str) -> dict[str, Any] | None:
+async def _call_tool_with_activity(
+    name: str,
+    args: dict[str, Any],
+    *,
+    session_id: str | None = None,
+    delegate: AcpBridgeDelegate | None = None,
+    heartbeat_interval: float = ACTIVITY_HEARTBEAT_INTERVAL,
+) -> str:
+    cb = delegate.on_activity if delegate is not None else None
+    if cb is not None:
+        cb()
+    hb = asyncio.create_task(_heartbeat(cb, heartbeat_interval)) if cb is not None else None
+    try:
+        return await _call_tool(name, args, session_id=session_id, delegate=delegate)
+    finally:
+        if hb is not None:
+            hb.cancel()
+            with contextlib.suppress(BaseException):
+                await hb
+        if cb is not None:
+            cb()
+
+
+async def _handle(
+    msg: dict[str, Any],
+    server_name: str,
+    *,
+    session_id: str | None = None,
+    delegate: AcpBridgeDelegate | None = None,
+) -> dict[str, Any] | None:
     method = msg.get("method")
     msg_id = msg.get("id")
     if msg_id is None:
@@ -133,6 +335,7 @@ def _handle(msg: dict[str, Any], server_name: str) -> dict[str, Any] | None:
                 "protocolVersion": proto,
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": server_name, "version": __version__},
+                "instructions": BRIDGE_INSTRUCTIONS,
             },
         }
     if method == "tools/list":
@@ -140,7 +343,12 @@ def _handle(msg: dict[str, Any], server_name: str) -> dict[str, Any] | None:
     if method == "tools/call":
         params = msg.get("params") or {}
         try:
-            text = _call_tool(str(params.get("name", "")), params.get("arguments") or {})
+            text = await _call_tool_with_activity(
+                str(params.get("name", "")),
+                params.get("arguments") or {},
+                session_id=session_id,
+                delegate=delegate,
+            )
             result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
         except Exception as exc:
             result = {"content": [{"type": "text", "text": f"error: {exc}"}], "isError": True}
@@ -150,57 +358,57 @@ def _handle(msg: dict[str, Any], server_name: str) -> dict[str, Any] | None:
     return {"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": f"method not found: {method}"}}
 
 
-def _make_http_server(server_name: str) -> ThreadingHTTPServer:
-    class Handler(BaseHTTPRequestHandler):
-        protocol_version = "HTTP/1.1"
+def _make_asgi_app(
+    server_name: str,
+    tokens: dict[str, str | None],
+    get_delegate: Any,
+) -> Starlette:
+    async def mcp_endpoint(request: Request) -> Response:
+        token = request.path_params.get("token", "")
+        if token not in tokens:
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        if request.method == "GET":
+            return JSONResponse({"error": "GET not supported"}, status_code=405)
+        if request.method == "DELETE":
+            return Response(status_code=200)
 
-        def _send(self, code: int, payload: dict[str, Any] | list[Any] | None, session: str | None = None) -> None:
-            body = b"" if payload is None else json.dumps(payload).encode()
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            if session:
-                self.send_header("Mcp-Session-Id", session)
-            self.end_headers()
-            if body:
-                self.wfile.write(body)
-
-        def do_POST(self) -> None:
-            if self.path != "/mcp":
-                self._send(404, {"error": "not found"})
-                return
-            length = int(self.headers.get("Content-Length") or 0)
-            raw = self.rfile.read(length)
-            session = self.headers.get("Mcp-Session-Id") or f"acpw-{server_name}"
+        content_length = request.headers.get("content-length")
+        if content_length:
             try:
-                msg = json.loads(raw)
+                if int(content_length) > MAX_BODY_BYTES:
+                    return JSONResponse({"error": "payload too large"}, status_code=413)
             except ValueError:
-                self._send(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
-                return
-            messages = msg if isinstance(msg, list) else [msg]
-            responses = [r for r in (_handle(m, server_name) for m in messages if isinstance(m, dict)) if r is not None]
-            if not responses:
-                self.send_response(202)
-                self.send_header("Content-Length", "0")
-                self.send_header("Mcp-Session-Id", session)
-                self.end_headers()
-                return
-            self._send(200, responses[0] if not isinstance(msg, list) else responses, session)
+                return JSONResponse({"error": "invalid content-length"}, status_code=400)
+        raw = await request.body()
+        if len(raw) > MAX_BODY_BYTES:
+            return JSONResponse({"error": "payload too large"}, status_code=413)
 
-        def do_GET(self) -> None:
-            # 无服务器主动消息；拒绝 SSE 长连接
-            self._send(405, {"error": "GET not supported"})
+        mcp_session = request.headers.get("Mcp-Session-Id") or f"acpw-{server_name}"
+        try:
+            msg = json.loads(raw)
+        except ValueError:
+            return JSONResponse(
+                {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}},
+                status_code=400,
+            )
 
-        def do_DELETE(self) -> None:
-            self.send_response(200)
-            self.send_header("Content-Length", "0")
-            self.end_headers()
+        session_id = tokens[token]
+        delegate = get_delegate()
+        messages = msg if isinstance(msg, list) else [msg]
+        responses: list[dict[str, Any]] = []
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            resp = await _handle(item, server_name, session_id=session_id, delegate=delegate)
+            if resp is not None:
+                responses.append(resp)
 
-        def log_message(self, fmt: str, *args: Any) -> None:
-            if os.environ.get("ACPW_DEBUG"):
-                log(f"[bridge] {fmt % args}")
+        if not responses:
+            return Response(status_code=202, headers={"Mcp-Session-Id": mcp_session})
+        payload: Any = responses if isinstance(msg, list) else responses[0]
+        return JSONResponse(payload, status_code=200, headers={"Mcp-Session-Id": mcp_session})
 
-    return ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    return Starlette(routes=[Route("/mcp/{token:str}", mcp_endpoint, methods=["POST", "GET", "DELETE"])])
 
 
 _LIBC: Any = None
@@ -218,13 +426,6 @@ def _die_with_parent() -> None:
 _PREEXEC = _die_with_parent if _LIBC is not None and sys.platform.startswith("linux") else None
 
 
-def _stop_server(server: ThreadingHTTPServer, thread: threading.Thread | None) -> None:
-    server.shutdown()
-    server.server_close()
-    if thread is not None:
-        thread.join(timeout=2)
-
-
 async def _drain_stderr(proc: asyncio.subprocess.Process) -> None:
     stderr = proc.stderr
     assert stderr is not None
@@ -237,47 +438,138 @@ async def _drain_stderr(proc: asyncio.subprocess.Process) -> None:
             log(f"bridge ssh: {text}")
 
 
-class Bridge:
-    """一个后端对应的桥：本地 MCP HTTP server（:0）+ 反向 ssh 隧道（-R 0:...）。
+class _EmbeddedHttpServer:
+    """运行在宿主同一 asyncio 事件循环内的轻量 ASGI HTTP server（零额外线程，无阻塞关闭）。"""
 
-    URL 仅在内存中维护；隧道进程按需启动，宿主退出时随进程组/pdeathsig 一并结束。
+    def __init__(self, app: Starlette) -> None:
+        self._app = app
+        self._server: uvicorn.Server | None = None
+        self._task: asyncio.Task[None] | None = None
+        self.port: int = 0
+
+    async def start(self) -> int:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(("127.0.0.1", 0))
+        sock.listen(64)
+        self.port = int(sock.getsockname()[1])
+
+        class _NoSignalServer(uvicorn.Server):
+            def install_signal_handlers(self) -> None:
+                return
+
+        cfg = uvicorn.Config(self._app, lifespan="off", access_log=False, log_level="critical")
+        server = _NoSignalServer(cfg)
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        while not server.started:
+            if task.done():
+                with contextlib.suppress(OSError):
+                    sock.close()
+                task.result()  # 向上抛出启动异常
+                raise RuntimeError("bridge http server exited before starting")
+            await asyncio.sleep(0.005)
+        self._server = server
+        self._task = task
+        return self.port
+
+    async def stop(self) -> None:
+        server, task = self._server, self._task
+        self._server = None
+        self._task = None
+        if server is not None:
+            server.should_exit = True
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(BaseException):
+                    await task
+
+
+class Bridge:
+    """一个后端对应的桥：本机异步 MCP HTTP server（:0）+ 反向 ssh 隧道（-R 0:...）。
+
+    URL 与随机 token 仅在内存中维护；宿主退出时随 shutdown / pdeathsig 一并结束。
     """
 
-    def __init__(self, spec: BridgeConfig) -> None:
+    def __init__(self, spec: BridgeConfig, delegate: AcpBridgeDelegate | None = None) -> None:
         self._spec = spec
-        self._server: ThreadingHTTPServer | None = None
-        self._thread: threading.Thread | None = None
+        self._delegate = delegate
+        self._http: _EmbeddedHttpServer | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._drain: asyncio.Task[None] | None = None
-        self._url: str | None = None
+        self._remote_port: int | None = None
+        self._tokens: dict[str, str | None] = {}
+        self._session_tokens: dict[str | None, str] = {}
         self._lock = asyncio.Lock()
 
     @property
     def name(self) -> str:
         return self._spec.name
 
-    async def mcp_server(self) -> HttpMcpServer | None:
-        url = await self._ensure()
-        if url is None:
+    @property
+    def public_url(self) -> str | None:
+        """用于日志与诊断展示的脱敏地址（不含 token）。"""
+        if self._remote_port is None:
             return None
-        return HttpMcpServer(name=self._spec.name, url=url, headers=[])
+        return f"http://127.0.0.1:{self._remote_port}/mcp"
+
+    def set_delegate(self, delegate: AcpBridgeDelegate | None) -> None:
+        self._delegate = delegate
+
+    def _token_for(self, session_id: str | None) -> str:
+        existing = self._session_tokens.get(session_id)
+        if existing is not None:
+            return existing
+        token = secrets.token_urlsafe(24)
+        self._session_tokens[session_id] = token
+        self._tokens[token] = session_id
+        return token
+
+    async def start_local_only(self) -> int:
+        """仅启动本地异步 MCP HTTP 服务（无 SSH 隧道），便于测试与内网直连扩展。"""
+        async with self._lock:
+            if self._http is not None:
+                return self._http.port
+            app = _make_asgi_app(f"acpw-{self._spec.name}", self._tokens, lambda: self._delegate)
+            http = _EmbeddedHttpServer(app)
+            port = await http.start()
+            self._http = http
+            return port
+
+    async def local_url(self, session_id: str | None = None) -> str:
+        port = await self.start_local_only()
+        token = self._token_for(session_id)
+        return f"http://127.0.0.1:{port}/mcp/{token}"
+
+    async def mcp_server(self, session_id: str | None = None) -> HttpMcpServer | None:
+        remote = await self._ensure()
+        if remote is None:
+            return None
+        token = self._token_for(session_id)
+        return HttpMcpServer(name=self._spec.name, url=f"http://127.0.0.1:{remote}/mcp/{token}", headers=[])
 
     async def close(self) -> None:
         async with self._lock:
             await self._stop_locked()
 
-    async def _ensure(self) -> str | None:
+    async def _ensure(self) -> int | None:
         async with self._lock:
-            if self._url is not None and self._proc is not None and self._proc.returncode is None:
-                return self._url
+            if self._remote_port is not None and self._proc is not None and self._proc.returncode is None:
+                return self._remote_port
             await self._stop_locked()
             return await self._start_locked()
 
-    async def _start_locked(self) -> str | None:
-        server = _make_http_server(f"acpw-{self._spec.name}")
-        port = int(server.server_address[1])
-        thread = threading.Thread(target=server.serve_forever, name=f"acpw-bridge-{self._spec.name}", daemon=True)
-        thread.start()
+    async def _start_locked(self) -> int | None:
+        app = _make_asgi_app(f"acpw-{self._spec.name}", self._tokens, lambda: self._delegate)
+        http = _EmbeddedHttpServer(app)
+        try:
+            port = await http.start()
+        except Exception as exc:
+            log(f"bridge {self._spec.name}: cannot start local http server: {exc!r}")
+            return None
+
         args = [
             "ssh",
             "-N",
@@ -285,6 +577,8 @@ class Bridge:
             "BatchMode=yes",
             "-o",
             "ExitOnForwardFailure=yes",
+            "-o",
+            "LogLevel=INFO",
             "-o",
             "ServerAliveInterval=15",
             "-o",
@@ -300,21 +594,22 @@ class Bridge:
                 stdin=asyncio.subprocess.DEVNULL,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.PIPE,
+                env={**os.environ, "LC_ALL": "C"},
                 preexec_fn=_PREEXEC,
             )
         except OSError as exc:
             log(f"bridge {self._spec.name}: cannot launch ssh: {exc}")
-            _stop_server(server, thread)
+            await http.stop()
             return None
         remote = await self._read_allocated(proc)
         if remote is None:
-            _stop_server(server, thread)
+            await http.stop()
             return None
-        self._server, self._thread, self._proc = server, thread, proc
+        self._http, self._proc = http, proc
         self._drain = asyncio.create_task(_drain_stderr(proc))
-        self._url = f"http://127.0.0.1:{remote}/mcp"
-        log(f"bridge {self._spec.name}: {self._url} -> {self._spec.host} (local :{port})")
-        return self._url
+        self._remote_port = remote
+        log(f"bridge {self._spec.name}: {self.public_url}/*** -> {self._spec.host} (local :{port})")
+        return remote
 
     async def _read_allocated(self, proc: asyncio.subprocess.Process) -> int | None:
         stderr = proc.stderr
@@ -345,7 +640,7 @@ class Bridge:
 
     async def _stop_locked(self) -> None:
         proc, self._proc = self._proc, None
-        self._url = None
+        self._remote_port = None
         if self._drain is not None:
             self._drain.cancel()
             with contextlib.suppress(BaseException):
@@ -359,7 +654,45 @@ class Bridge:
                 proc.kill()
                 with contextlib.suppress(Exception):
                     await proc.wait()
-        server, thread = self._server, self._thread
-        self._server, self._thread = None, None
-        if server is not None:
-            _stop_server(server, thread)
+        http, self._http = self._http, None
+        if http is not None:
+            await http.stop()
+        self._tokens.clear()
+        self._session_tokens.clear()
+
+
+class BridgePool:
+    """管理多个后端的桥实例，使 ProxyAgent 不必直接持有隧道细节。"""
+
+    def __init__(self) -> None:
+        self._bridges: dict[str, Bridge] = {}
+        self._delegate: AcpBridgeDelegate | None = None
+
+    def set_delegate(self, delegate: AcpBridgeDelegate | None) -> None:
+        self._delegate = delegate
+        for bridge in self._bridges.values():
+            bridge.set_delegate(delegate)
+
+    async def mcp_server(self, backend: Backend, session_id: str) -> HttpMcpServer | None:
+        if backend.bridge is None:
+            return None
+        bridge = self._bridges.get(backend.name)
+        if bridge is None:
+            bridge = Bridge(backend.bridge, delegate=self._delegate)
+            self._bridges[backend.name] = bridge
+        entry = await bridge.mcp_server(session_id)
+        if entry is None:
+            log(f"bridge {bridge.name} for backend {backend.name} unavailable; continuing without it")
+        return entry
+
+    async def close(self, name: str) -> None:
+        bridge = self._bridges.pop(name, None)
+        if bridge is not None:
+            try:
+                await bridge.close()
+            except Exception as exc:  # 清理阶段尽力而为
+                log(f"bridge {name} close failed: {exc!r}")
+
+    async def close_all(self) -> None:
+        for name in list(self._bridges):
+            await self.close(name)

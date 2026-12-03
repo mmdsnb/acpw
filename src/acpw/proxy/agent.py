@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import os
 import time
+from dataclasses import dataclass, field
 from typing import Any, cast
 
 from acp.exceptions import RequestError
@@ -29,12 +30,14 @@ from acp.schema import (
     SessionUpdateCompactionSummaryChunk,
     SessionUpdateCompactionUpdate,
     SetSessionConfigOptionResponse,
+    SetSessionModeResponse,
     SetSessionTitleResponse,
     TextContentBlock,
     UserMessageChunk,
 )
 
-from acpw.bridge import Bridge
+from acpw import __version__
+from acpw.bridge import AcpBridgeDelegate, BridgePool
 from acpw.config import Backend
 from acpw.errors import BackendGone
 from acpw.log import log
@@ -42,7 +45,28 @@ from acpw.models import dump_model, join_model, model_option, probe_models, spli
 from acpw.proxy.backend import BackendProcess
 from acpw.store import Store
 
-HANDOFF_HEADER = "你正在接续一个被中断的会话。下面是此前的对话，请在此基础上继续，不要重复已完成的工作。\n\n"
+HANDOFF_HEADER = (
+    "你正在接续一个被中断或切换后端的会话。下面是此前的对话上下文，"
+    "请仅记住背景并简短确认已收到，不要执行任何操作或调用工具，等待下一条用户消息。\n\n"
+)
+PROBE_FAILURE_BACKOFF = 60.0
+
+
+@dataclass
+class _Session:
+    """单个虚拟会话的内存状态，收拢所有映射与参数，避免散落字段失同步。"""
+
+    vsid: str
+    cwd: str
+    bsid: str | None = None
+    turn: int = 0
+    needs_rebuild: bool = False
+    busy: bool = False
+    additional_directories: list[str] | None = None
+    mcp_servers: Any = None
+    system_prompt: Any = None
+    perm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
+    assistant_buf: list[str] = field(default_factory=list)
 
 
 class ProxyAgent:
@@ -58,36 +82,40 @@ class ProxyAgent:
         self._store = store
         self._unstable = unstable
         self._client: Any = None
+        self._client_caps: ClientCapabilities | None = None
         self._backend: BackendProcess | None = None
         self._init_kwargs: dict[str, Any] | None = None
-        self._v2b: dict[str, str] = {}
+        self._sessions: dict[str, _Session] = {}
         self._b2v: dict[str, str] = {}
-        self._cwd: dict[str, str] = {}
-        self._turn: dict[str, int] = {}
-        self._needs_rebuild: set[str] = set()
-        self._busy: set[str] = set()
-        self._perm_tasks: set[asyncio.Task[Any]] = set()
-        self._suppress = False
+        self._suppressed_bsids: set[str] = set()
         self._client_compaction = False
         self._request_timeout = float(os.environ.get("ACPW_REQUEST_TIMEOUT", "120"))
         self._stall_timeout = float(os.environ.get("ACPW_STALL_TIMEOUT", "600"))
-        self._bridges: dict[str, Bridge] = {}
+        self._handoff_max_chars = int(os.environ.get("ACPW_HANDOFF_MAX_CHARS", "120000"))
+        self._probe_failed: dict[str, float] = {}
+        self._bridges = BridgePool()
+        self._backend_lock = asyncio.Lock()
+        self._closed = False
 
     def on_connect(self, conn: Any) -> None:
         self._client = conn
+        self._sync_bridge_delegate()
 
     # ---- Agent 侧 ----
 
     async def initialize(
         self, protocol_version: int, client_capabilities: Any = None, client_info: Any = None, **kw: Any
     ) -> InitializeResponse:
+        self._client_caps = cast(ClientCapabilities, client_capabilities) if client_capabilities is not None else None
+        self._sync_bridge_delegate()
         self._init_kwargs = {
             "protocol_version": protocol_version,
             "client_capabilities": self._upgrade_client_caps(client_capabilities),
             "client_info": client_info,
         }
-        await self._spawn_backend()
-        backend_init = self._require_backend().init_response
+        async with self._backend_lock:
+            await self._spawn_backend_locked()
+            backend_init = self._require_backend().init_response
         assert backend_init is not None
         caps = backend_init.agent_capabilities
         # 只声明 ACPW 真正实现的能力，其余一律不声明（能力向下取交集）
@@ -101,7 +129,7 @@ class ProxyAgent:
                 if self._unstable
                 else None,
             ),
-            agent_info=Implementation(name="acpw", title="ACPW", version="0.0.4"),
+            agent_info=Implementation(name="acpw", title="ACPW", version=__version__),
         )
 
     async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse | None:
@@ -115,22 +143,24 @@ class ProxyAgent:
         system_prompt: Any = None,
         **kw: Any,
     ) -> NewSessionResponse:
-        if self._backend is None or not self._backend.alive:
-            await self._spawn_backend()
-        backend = self._require_backend()
-        vsid = self._store.claim_vsid(cwd)
-        created = await self._new_session(
-            backend.client,
-            self._name,
-            cwd=cwd,
-            additional_directories=additional_directories,
-            mcp_servers=mcp_servers,
-            system_prompt=system_prompt,
-        )
-        self._bind(vsid, created.session_id, cwd)
-        self._store.touch(vsid, self._name, os.getpid())
-        log(f"new_session {vsid} -> backend {created.session_id}")
-        self._seed_catalog(self._name, created.config_options)
+        async with self._backend_lock:
+            if self._backend is None or not self._backend.alive:
+                await self._spawn_backend_locked()
+            backend = self._require_backend()
+            vsid = self._store.claim_vsid(cwd)
+            sess = _Session(
+                vsid=vsid,
+                cwd=cwd,
+                additional_directories=additional_directories,
+                mcp_servers=mcp_servers,
+                system_prompt=system_prompt,
+            )
+            self._sessions[vsid] = sess
+            created = await self._new_session(backend.client, self._name, sess)
+            self._bind(sess, created.session_id)
+            self._store.touch(vsid, self._name, os.getpid())
+            log(f"new_session {vsid} -> backend {created.session_id}")
+            self._seed_catalog(self._name, created.config_options)
         await self._probe_missing(cwd)
         return NewSessionResponse(
             session_id=vsid,
@@ -139,10 +169,14 @@ class ProxyAgent:
         )
 
     async def load_session(self, cwd: str, session_id: str, mcp_servers: Any = None, **kw: Any) -> LoadSessionResponse:
-        self._cwd.setdefault(session_id, cwd)
+        resolved_cwd = cwd or self._store.get_cwd(session_id) or "."
+        self._store.add_session(session_id, resolved_cwd)
+        sess = self._get_session(session_id, cwd=resolved_cwd)
+        if mcp_servers is not None:
+            sess.mcp_servers = mcp_servers
         await self._ensure_session(session_id)
         self._store.touch(session_id, self._name, os.getpid())
-        await self._probe_missing(cwd)
+        await self._probe_missing(sess.cwd)
         for kind, payload in self._store.timeline(session_id):
             if kind == "message":
                 role, text = payload
@@ -164,27 +198,34 @@ class ProxyAgent:
         return LoadSessionResponse(config_options=self._synth_options(session_id, None))
 
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
-        text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
-        turn = self._turn.get(session_id)
-        if turn is None:
-            turn = self._store.last_turn(session_id)
-        turn += 1
-        self._turn[session_id] = turn
-        self._store.add_message(session_id, turn, "user", text)
+        sess = self._get_session(session_id)
+        if sess.busy:
+            raise RequestError(-32000, "该会话上一轮尚未结束")
 
-        self._busy.add(session_id)
+        text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
+        turn = max(sess.turn, self._store.last_turn(session_id)) + 1
+        sess.turn = turn
+        sess.busy = True
         try:
             try:
+                # 先确保会话已建立（必要时交接此前历史），再把本轮消息落库，避免当前指令在交接中被重复注入
                 await self._ensure_session(session_id)
+                self._store.add_message(session_id, turn, "user", text)
                 self._store.touch(session_id, self._name, os.getpid())
                 backend = self._require_backend()
-                resp = await self._prompt_with_watchdog(backend, self._v2b[session_id], prompt, kw)
+                assert sess.bsid is not None
+                resp = await self._prompt_with_watchdog(backend, sess.bsid, prompt, kw)
             except BackendGone as exc:
-                await self._close_turn(session_id, turn, str(exc))
+                self._flush_assistant(sess)
+                await self._close_turn(sess, turn, str(exc))
                 return PromptResponse(stop_reason="cancelled")
+            except BaseException:
+                self._flush_assistant(sess)
+                raise
         finally:
-            self._busy.discard(session_id)
+            sess.busy = False
 
+        self._flush_assistant(sess)
         self._store.record_turn(session_id, turn, resp.stop_reason)
         self._store.touch(session_id, self._name, os.getpid())
         return resp
@@ -193,28 +234,38 @@ class ProxyAgent:
         self, config_id: str, session_id: str, value: str | bool, **kw: Any
     ) -> SetSessionConfigOptionResponse:
         await self._ensure_session(session_id)
-        if config_id == "model" and isinstance(value, str):
+        is_model = self._is_model_config(config_id)
+        if is_model and isinstance(value, str):
             target, raw = split_model(value)
             if target is not None and target != self._name:
                 if target not in self._backends:
                     raise RequestError(-32602, f"未知后端 {target}")
-                if session_id in self._busy:
-                    raise RequestError(-32000, "本轮尚未结束，turn 边界后再切换后端")
                 native = await self._switch(session_id, target, raw)
                 return SetSessionConfigOptionResponse(config_options=self._synth_options(session_id, native))
             value = raw
+            config_id = self._model_id(self._name)
 
+        sess = self._get_session(session_id)
         backend = self._require_backend()
+        assert sess.bsid is not None
         resp = await self._call(
-            lambda: backend.client.set_config_option(
-                config_id=config_id, session_id=self._v2b[session_id], value=value
-            )
+            lambda: backend.client.set_config_option(config_id=config_id, session_id=sess.bsid, value=value)
         )
-        if config_id == "model":
+        if is_model:
             chosen = model_option(resp.config_options)
             if chosen is not None:
                 self._store.set_model_choice(session_id, self._name, chosen.current_value)
         return SetSessionConfigOptionResponse(config_options=self._synth_options(session_id, resp.config_options))
+
+    async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
+        await self._ensure_session(session_id)
+        sess = self._get_session(session_id)
+        backend = self._require_backend()
+        assert sess.bsid is not None
+        return cast(
+            SetSessionModeResponse | None,
+            await self._call(lambda: backend.client.set_session_mode(session_id=sess.bsid, mode_id=mode_id, **kw)),
+        )
 
     async def set_session_title(self, session_id: str, title: str, **kw: Any) -> SetSessionTitleResponse:
         title = title.strip()
@@ -225,7 +276,8 @@ class ProxyAgent:
         return SetSessionTitleResponse(title=title)
 
     async def cancel(self, session_id: str, **kw: Any) -> None:
-        bsid = self._v2b.get(session_id)
+        sess = self._sessions.get(session_id)
+        bsid = sess.bsid if sess is not None else None
         backend = self._backend
         if bsid and backend is not None and backend.alive:
             try:
@@ -234,30 +286,38 @@ class ProxyAgent:
                 log(f"cancel {bsid} failed: {exc!r}")
 
     async def shutdown(self) -> None:
-        for name in list(self._bridges):
-            await self._close_bridge(name)
-        await self._stop_backend()
-        self._store.close()
-        log("down")
+        async with self._backend_lock:
+            if self._closed:
+                return
+            self._closed = True
+            for sess in self._sessions.values():
+                self._flush_assistant(sess)
+            await self._bridges.close_all()
+            await self._stop_backend_locked()
+            self._store.close()
+            log("down")
 
     # ---- 后端转发 ----
 
     async def forward_update(self, bsid: str, update: Any) -> None:
         vsid = self._b2v.get(bsid)
-        if vsid is None or self._suppress:
+        if vsid is None or bsid in self._suppressed_bsids:
             return
+        sess = self._sessions.get(vsid)
         if isinstance(update, SessionUpdateCompactionUpdate):
+            if sess is not None:
+                self._flush_assistant(sess)
             summary = None if update.summary is None else "".join(_block_text(b) for b in update.summary)
             self._store.apply_compaction(vsid, update.compaction_id, status=update.status, summary=summary)
             if not self._client_compaction:
                 return
         elif isinstance(update, SessionUpdateCompactionSummaryChunk):
+            if sess is not None:
+                self._flush_assistant(sess)
             self._store.apply_compaction(vsid, update.compaction_id, chunk=_block_text(update.content))
             if not self._client_compaction:
                 return
         elif isinstance(update, ConfigOptionUpdate):
-            if self._suppress:
-                return
             chosen = model_option(update.config_options)
             if chosen is not None:
                 self._store.set_model_choice(vsid, self._name, chosen.current_value)
@@ -268,7 +328,10 @@ class ProxyAgent:
         elif isinstance(update, AgentMessageChunk):
             text = getattr(update.content, "text", "") or ""
             if text:
-                self._store.add_message(vsid, self._turn.get(vsid, 0), "assistant", text)
+                if sess is not None:
+                    sess.assistant_buf.append(text)
+                else:
+                    self._store.add_message(vsid, self._store.last_turn(vsid), "assistant", text)
         elif isinstance(update, SessionInfoUpdate):
             if update.title is not None:
                 if self._store.get_title(vsid) is not None:
@@ -279,81 +342,111 @@ class ProxyAgent:
         await self._client.session_update(vsid, update)
 
     async def forward_permission(self, vsid: str, tool_call: Any, options: Any) -> RequestPermissionResponse:
+        sess = self._get_session(vsid)
         task = asyncio.current_task()
         if task is not None:
-            self._perm_tasks.add(task)
+            sess.perm_tasks.add(task)
         try:
             return await self._client.request_permission(vsid, tool_call, options)
         finally:
             if task is not None:
-                self._perm_tasks.discard(task)
+                sess.perm_tasks.discard(task)
 
     # ---- 内部 ----
+
+    def _sync_bridge_delegate(self) -> None:
+        if self._client is None:
+            self._bridges.set_delegate(None)
+            return
+        fs = getattr(self._client_caps, "fs", None) if self._client_caps is not None else None
+        delegate = AcpBridgeDelegate(
+            client=self._client,
+            can_read=bool(getattr(fs, "read_text_file", False)),
+            can_write=bool(getattr(fs, "write_text_file", False)),
+            can_terminal=bool(getattr(self._client_caps, "terminal", False)),
+            on_activity=self._touch_backend,
+        )
+        self._bridges.set_delegate(delegate)
+
+    def _touch_backend(self) -> None:
+        if self._backend is not None:
+            self._backend.touch()
+
+    def _get_session(self, vsid: str, *, cwd: str | None = None) -> _Session:
+        sess = self._sessions.get(vsid)
+        if sess is not None:
+            if cwd:
+                sess.cwd = cwd
+            return sess
+        resolved_cwd = cwd or self._store.get_cwd(vsid) or "."
+        sess = _Session(vsid=vsid, cwd=resolved_cwd, turn=self._store.last_turn(vsid))
+        self._sessions[vsid] = sess
+        return sess
+
+    def _flush_assistant(self, sess: _Session) -> None:
+        if not sess.assistant_buf:
+            return
+        text = "".join(sess.assistant_buf)
+        sess.assistant_buf.clear()
+        if text:
+            self._store.add_message(sess.vsid, sess.turn, "assistant", text)
 
     def _require_backend(self) -> BackendProcess:
         assert self._backend is not None, "backend not spawned"
         return self._backend
 
-    async def _spawn_backend(self) -> None:
-        await self._stop_backend()
-        self._needs_rebuild.update(self._v2b)
-        self._v2b.clear()
+    async def _spawn_backend_locked(self) -> None:
+        await self._stop_backend_locked()
+        for sess in self._sessions.values():
+            if sess.bsid is not None:
+                sess.needs_rebuild = True
+                sess.bsid = None
         self._b2v.clear()
         self._backend = BackendProcess(self._cmd, self)
         try:
             init = await asyncio.wait_for(self._backend.start(self._init_kwargs or {}), timeout=self._request_timeout)
         except TimeoutError as exc:
             log(f"backend handshake timed out after {self._request_timeout:.0f}s")
-            await self._stop_backend()
+            await self._stop_backend_locked()
             raise BackendGone(f"backend handshake timeout {self._request_timeout:.0f}s") from exc
         caps = init.agent_capabilities
         log(f"backend up: {' '.join(self._cmd)} (loadSession={bool(caps and caps.load_session)})")
 
-    async def _stop_backend(self) -> None:
+    async def _stop_backend_locked(self) -> None:
         if self._backend is not None:
             await self._backend.stop()
             self._backend = None
 
-    def _bridge_for(self, name: str) -> Bridge | None:
+    async def _stop_backend(self) -> None:
+        async with self._backend_lock:
+            await self._stop_backend_locked()
+
+    async def _mcp_servers(self, name: str, vsid: str, extra: Any) -> Any:
+        """客户端注入的 mcpServers + 该后端配置的桥（本机 fs/shell），桥不可用时降级为原列表。"""
         backend = self._backends.get(name)
         if backend is None or backend.bridge is None:
-            return None
-        bridge = self._bridges.get(name)
-        if bridge is None:
-            bridge = Bridge(backend.bridge)
-            self._bridges[name] = bridge
-        return bridge
-
-    async def _close_bridge(self, name: str) -> None:
-        bridge = self._bridges.pop(name, None)
-        if bridge is not None:
-            try:
-                await bridge.close()
-            except Exception as exc:  # 清理阶段尽力而为
-                log(f"bridge {name} close failed: {exc!r}")
-
-    async def _mcp_servers(self, name: str, extra: Any) -> Any:
-        """客户端注入的 mcpServers + 该后端配置的桥（本机 fs/shell），桥不可用时降级为原列表。"""
-        bridge = self._bridge_for(name)
-        if bridge is None:
             return extra
-        entry = await bridge.mcp_server()
+        entry = await self._bridges.mcp_server(backend, vsid)
         if entry is None:
-            log(f"bridge {bridge.name} for backend {name} unavailable; continuing without it")
             return extra
         return [*(extra or []), entry]
 
-    async def _new_session(self, client: Any, name: str, *, timeout: float | None = None, **kw: Any) -> Any:
-        """new_session 统一入口：附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
-        extra = kw.pop("mcp_servers", None)
-        mcp = await self._mcp_servers(name, extra)
+    async def _new_session(self, client: Any, name: str, sess: _Session, *, timeout: float | None = None) -> Any:
+        """new_session 统一入口：透传会话初始参数并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
+        extra = sess.mcp_servers
+        mcp = await self._mcp_servers(name, sess.vsid, extra)
+        kw: dict[str, Any] = {"cwd": sess.cwd}
+        if sess.additional_directories is not None:
+            kw["additional_directories"] = sess.additional_directories
+        if sess.system_prompt is not None:
+            kw["system_prompt"] = sess.system_prompt
 
         async def attempt(servers: Any) -> Any:
             def factory() -> Any:
                 return client.new_session(mcp_servers=servers, **kw)
 
             if timeout is None:
-                return await self._call(factory)
+                return await self._call(factory, locked=True)
             return await asyncio.wait_for(factory(), timeout=timeout)
 
         try:
@@ -364,27 +457,36 @@ class ProxyAgent:
             if mcp is extra:
                 raise
             log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
-            await self._close_bridge(name)
+            await self._bridges.close(name)
             return await attempt(extra)
 
     async def _ensure_session(self, vsid: str) -> None:
-        if self._backend is None or not self._backend.alive:
-            await self._spawn_backend()
-        backend = self._require_backend()
-        if vsid in self._v2b and vsid not in self._needs_rebuild:
+        sess = self._get_session(vsid)
+        if (
+            self._backend is not None
+            and self._backend.alive
+            and sess.bsid is not None
+            and not sess.needs_rebuild
+        ):
             return
-        cwd = self._cwd.get(vsid, ".")
-        created = await self._new_session(backend.client, self._name, cwd=cwd, mcp_servers=[])
-        self._bind(vsid, created.session_id, cwd)
-        self._needs_rebuild.discard(vsid)
-        self._seed_catalog(self._name, created.config_options)
-        await self._apply_choice(vsid, created.session_id)
-        await self._inject_handoff(vsid, created.session_id)
+        async with self._backend_lock:
+            if self._backend is None or not self._backend.alive:
+                await self._spawn_backend_locked()
+            backend = self._require_backend()
+            if sess.bsid is not None and not sess.needs_rebuild:
+                return
+            created = await self._new_session(backend.client, self._name, sess)
+            self._bind(sess, created.session_id)
+            sess.needs_rebuild = False
+            self._seed_catalog(self._name, created.config_options)
+            await self._apply_choice(vsid, created.session_id)
+            await self._inject_handoff(vsid, created.session_id)
 
-    def _bind(self, vsid: str, bsid: str, cwd: str) -> None:
-        self._v2b[vsid] = bsid
-        self._b2v[bsid] = vsid
-        self._cwd.setdefault(vsid, cwd)
+    def _bind(self, sess: _Session, bsid: str) -> None:
+        if sess.bsid is not None and sess.bsid != bsid:
+            self._b2v.pop(sess.bsid, None)
+        sess.bsid = bsid
+        self._b2v[bsid] = sess.vsid
 
     async def _inject_handoff(self, vsid: str, bsid: str, backend: BackendProcess | None = None) -> None:
         material = self._handoff_material(vsid)
@@ -393,15 +495,17 @@ class ProxyAgent:
         compacted = self._store.latest_completed(vsid) is not None
         log(f"inject handoff for {vsid} ({'summary+tail' if compacted else 'full history'} -> {bsid})")
         target = backend if backend is not None else self._require_backend()
-        self._suppress = True
+        self._suppressed_bsids.add(bsid)
         try:
-            await self._prompt_with_watchdog(target, bsid, [TextContentBlock(text=HANDOFF_HEADER + material)], {})
+            await self._prompt_with_watchdog(
+                target, bsid, [TextContentBlock(text=HANDOFF_HEADER + material)], {}, locked=True
+            )
         except BackendGone:
             raise
         except Exception as exc:  # 注入失败不影响主流程，交接降级为空
             log(f"handoff injection failed: {exc!r}")
         finally:
-            self._suppress = False
+            self._suppressed_bsids.discard(bsid)
 
     def _handoff_material(self, vsid: str) -> str | None:
         compacted = self._store.latest_completed(vsid)
@@ -410,10 +514,11 @@ class ProxyAgent:
             tail = _coalesce(self._store.history(vsid, after_id=anchor))
             parts = [f"【历史压缩摘要】\n{summary}"]
             if tail:
-                parts.append("【压缩之后的对话】\n" + _transcript(tail))
+                budget = max(1000, self._handoff_max_chars - len(parts[0]) - 64)
+                parts.append("【压缩之后的对话】\n" + _truncate_transcript(tail, budget))
             return "\n\n".join(parts)
         history = _coalesce(self._store.history(vsid))
-        return _transcript(history) if history else None
+        return _truncate_transcript(history, self._handoff_max_chars) if history else None
 
     def _upgrade_client_caps(self, caps: Any) -> ClientCapabilities:
         """对后端声明 compaction 支持以拿到结构化压缩事件；对真实客户端是否转发另行记录。"""
@@ -433,10 +538,13 @@ class ProxyAgent:
             self._store.cache_models(name, data)
 
     async def _probe_missing(self, cwd: str) -> None:
+        now = time.monotonic()
         todo = {
             name: backend
             for name, backend in self._backends.items()
-            if name != self._name and self._store.cached_models(name) is None
+            if name != self._name
+            and self._store.cached_models(name) is None
+            and (now - self._probe_failed.get(name, 0.0) >= PROBE_FAILURE_BACKOFF)
         }
         if not todo:
             return
@@ -445,20 +553,28 @@ class ProxyAgent:
         for name, data in zip(todo, results, strict=False):
             if data is not None:
                 self._store.cache_models(name, data)
+                self._probe_failed.pop(name, None)
                 ready.append(name)
+            else:
+                self._probe_failed[name] = time.monotonic()
         log(f"probed model catalogs: {', '.join(ready) or 'none'}")
 
     def _model_id(self, name: str) -> str:
-        data = self._store.cached_models(name) or {}
+        data = self._store.cached_models(name, ttl=None) or {}
         return str(data.get("option_id") or "model")
 
+    def _is_model_config(self, config_id: str) -> bool:
+        return config_id == self._model_id(self._name) or config_id == "model"
+
     def _aggregate(self, vsid: str) -> SessionConfigOptionSelect | None:
-        if self._store.cached_models(self._name) is None:
+        # 展示聚合菜单时容忍缓存超过 TTL（永不因 10 分钟过期导致下拉菜单突然消失）
+        current_catalog = self._store.cached_models(self._name, ttl=None)
+        if current_catalog is None:
             return None
         options: list[SessionConfigSelectOption] = []
         valid: set[str] = set()
         for name in self._backends:
-            data = self._store.cached_models(name)
+            data = self._store.cached_models(name, ttl=None)
             if not data:
                 continue
             for item in data.get("options", []):
@@ -473,7 +589,7 @@ class ProxyAgent:
         if chosen:
             current = join_model(self._name, chosen)
         if current not in valid:
-            fallback = (self._store.cached_models(self._name) or {}).get("current")
+            fallback = current_catalog.get("current")
             candidate = join_model(self._name, fallback) if fallback else None
             current = candidate if candidate in valid else options[0].value
         return SessionConfigOptionSelect(
@@ -508,7 +624,7 @@ class ProxyAgent:
         if not choice:
             return
         backend = self._require_backend()
-        self._suppress = True
+        self._suppressed_bsids.add(bsid)
         try:
             await asyncio.wait_for(
                 backend.client.set_config_option(
@@ -518,65 +634,74 @@ class ProxyAgent:
             )
         except TimeoutError as exc:
             log(f"apply model choice timed out for {vsid}; stopping backend")
-            await self._stop_backend()
+            await self._stop_backend_locked()
             raise BackendGone(f"set_config_option timeout {self._request_timeout:.0f}s") from exc
         except Exception as exc:  # 模型不可用时退回后端默认，不阻塞重建
             log(f"apply model choice failed for {vsid}: {exc!r}")
         finally:
-            self._suppress = False
+            self._suppressed_bsids.discard(bsid)
 
     async def _switch(self, vsid: str, target_name: str, raw_model: str) -> list[Any]:
-        target = self._backends[target_name]
-        cwd = self._cwd.get(vsid, ".")
-        log(f"switch {vsid}: {self._name} -> {target_name} (model {raw_model})")
-        new = BackendProcess(target.cmd, self)
-        try:
-            await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
-            created = await self._new_session(
-                new.client, target_name, cwd=cwd, mcp_servers=[], timeout=self._request_timeout
-            )
-            resp = await asyncio.wait_for(
-                new.client.set_config_option(
-                    config_id=self._model_id(target_name), session_id=created.session_id, value=raw_model
-                ),
-                timeout=self._request_timeout,
-            )
-            native = list(resp.config_options or [])
-            self._suppress = True
+        async with self._backend_lock:
+            if any(s.busy for s in self._sessions.values()):
+                raise RequestError(-32000, "有会话尚未结束，turn 边界后再切换后端")
+            target = self._backends[target_name]
+            sess = self._get_session(vsid)
+            log(f"switch {vsid}: {self._name} -> {target_name} (model {raw_model})")
+            new = BackendProcess(target.cmd, self)
+            temp_bsid: str | None = None
             try:
-                await self._inject_handoff(vsid, created.session_id, backend=new)
-            finally:
-                self._suppress = False
-        except Exception as exc:
-            await new.stop()
-            raise RequestError(-32000, f"切换到 {target_name} 失败: {exc}") from exc
+                await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
+                created = await self._new_session(new.client, target_name, sess, timeout=self._request_timeout)
+                temp_bsid = created.session_id
+                # 交接期间先建立反向映射，防止新后端发起权限/文件回调时 KeyError
+                self._b2v[temp_bsid] = vsid
+                resp = await asyncio.wait_for(
+                    new.client.set_config_option(
+                        config_id=self._model_id(target_name), session_id=temp_bsid, value=raw_model
+                    ),
+                    timeout=self._request_timeout,
+                )
+                native = list(resp.config_options or [])
+                await self._inject_handoff(vsid, temp_bsid, backend=new)
+            except Exception as exc:
+                if temp_bsid is not None:
+                    self._b2v.pop(temp_bsid, None)
+                await new.stop()
+                raise RequestError(-32000, f"切换到 {target_name} 失败: {exc}") from exc
 
-        for other in list(self._v2b):
-            if other != vsid:
-                self._needs_rebuild.add(other)
-        await self._stop_backend()
-        self._backend = new
-        self._name = target_name
-        self._cmd = target.cmd
-        self._v2b.clear()
-        self._b2v.clear()
-        self._bind(vsid, created.session_id, cwd)
-        self._store.set_model_choice(vsid, target_name, raw_model)
-        self._store.set_setting("last_backend", target_name)
-        self._store.touch(vsid, target_name, os.getpid())
-        self._seed_catalog(target_name, native)
-        return native
+            for other_vsid, other in self._sessions.items():
+                if other_vsid != vsid and other.bsid is not None:
+                    other.needs_rebuild = True
+                    other.bsid = None
+            await self._stop_backend_locked()
+            self._backend = new
+            self._name = target_name
+            self._cmd = target.cmd
+            self._b2v.clear()
+            sess.bsid = None
+            self._bind(sess, created.session_id)
+            sess.needs_rebuild = False
+            self._store.set_model_choice(vsid, target_name, raw_model)
+            self._store.set_setting("last_backend", target_name)
+            self._store.touch(vsid, target_name, os.getpid())
+            self._seed_catalog(target_name, native)
+            return native
 
-    async def _close_turn(self, vsid: str, turn: int, reason: str) -> None:
-        log(f"backend died during turn {turn} of {vsid}: {reason}")
-        for task in list(self._perm_tasks):
+    async def _close_turn(self, sess: _Session, turn: int, reason: str) -> None:
+        log(f"backend died during turn {turn} of {sess.vsid}: {reason}")
+        for task in list(sess.perm_tasks):
             if task is not asyncio.current_task():
                 task.cancel()
-        self._perm_tasks.clear()
-        self._needs_rebuild.add(vsid)
-        self._v2b.pop(vsid, None)
-        self._store.record_turn(vsid, turn, "cancelled")
-        await self._notify(vsid, "后端已中断（可能是额度耗尽或进程退出），本轮已取消。文件改动已保留，重新发送即可。")
+        sess.perm_tasks.clear()
+        sess.needs_rebuild = True
+        if sess.bsid is not None:
+            self._b2v.pop(sess.bsid, None)
+            sess.bsid = None
+        self._store.record_turn(sess.vsid, turn, "cancelled")
+        await self._notify(
+            sess.vsid, "后端已中断（可能是额度耗尽或进程退出），本轮已取消。文件改动已保留，重新发送即可。"
+        )
 
     async def _notify(self, vsid: str, text: str) -> None:
         try:
@@ -584,12 +709,15 @@ class ProxyAgent:
         except Exception:  # 客户端已断开时无需再通知
             pass
 
-    async def _call(self, factory: Any) -> Any:
+    async def _call(self, factory: Any, *, locked: bool = False) -> Any:
         try:
             return await asyncio.wait_for(factory(), timeout=self._request_timeout)
         except TimeoutError as exc:
             log(f"backend request timed out after {self._request_timeout:.0f}s; stopping backend")
-            await self._stop_backend()
+            if locked:
+                await self._stop_backend_locked()
+            else:
+                await self._stop_backend()
             raise BackendGone(f"backend request timeout {self._request_timeout:.0f}s") from exc
         except asyncio.CancelledError:
             raise
@@ -600,7 +728,7 @@ class ProxyAgent:
             raise
 
     async def _prompt_with_watchdog(
-        self, backend: BackendProcess, bsid: str, prompt: list[Any], kw: dict[str, Any]
+        self, backend: BackendProcess, bsid: str, prompt: list[Any], kw: dict[str, Any], *, locked: bool = False
     ) -> PromptResponse:
         """turn 期间监控后端静默：超过 stall 阈值就杀掉进程并抛 BackendGone。"""
         backend.touch()
@@ -611,7 +739,10 @@ class ProxyAgent:
                 if idle >= self._stall_timeout:
                     log(f"backend silent for {idle:.0f}s during turn; stopping it")
                     if backend is self._backend:
-                        await self._stop_backend()
+                        if locked:
+                            await self._stop_backend_locked()
+                        else:
+                            await self._stop_backend()
                     else:
                         await backend.stop()
                     raise BackendGone(f"backend silent for {idle:.0f}s")
@@ -648,3 +779,12 @@ def _coalesce(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
 
 def _transcript(rows: list[tuple[str, str]]) -> str:
     return "\n".join(f"{'用户' if role == 'user' else '助手'}: {text}" for role, text in rows)
+
+
+def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int) -> str:
+    full = _transcript(rows)
+    if max_chars <= 0 or len(full) <= max_chars:
+        return full
+    marker = "...[更早的对话已截断]...\n"
+    keep = max(0, max_chars - len(marker))
+    return marker + full[-keep:] if keep else marker.rstrip()

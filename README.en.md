@@ -109,6 +109,8 @@ Limitations: one proxy process drives one backend at a time (shared by all virtu
 | `ACPW_DEBUG` | Enable SDK debug logging on stderr |
 | `ACPW_REQUEST_TIMEOUT` | Timeout in seconds for non-prompt backend requests, default `120`; on timeout the backend is killed |
 | `ACPW_STALL_TIMEOUT` | Tolerated backend silence during a turn, default `600`; on timeout the backend is killed and the turn ends `cancelled` |
+| `ACPW_HANDOFF_MAX_CHARS` | Max characters of handoff text injected on rebuild/switch, default `120000`; the oldest content is truncated |
+| `ACPW_BRIDGE_RPC_TIMEOUT` | Seconds to wait for a bridged tool call to be served by the client's capabilities (including human approval), default `25` |
 
 Backend credentials go through the backend's own environment variables — ACPW passes the environment through untouched.
 
