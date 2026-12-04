@@ -637,7 +637,9 @@ class Bridge:
             log(f"bridge {self._spec.name}: ssh reported no forwarded port within {START_TIMEOUT:.0f}s")
             remote = None
         if remote is None:
-            proc.kill()
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
             with contextlib.suppress(Exception):
                 await proc.wait()
         return remote
@@ -651,11 +653,13 @@ class Bridge:
                 await self._drain
             self._drain = None
         if proc is not None and proc.returncode is None:
-            proc.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=5)
             except TimeoutError:
-                proc.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
                 with contextlib.suppress(Exception):
                     await proc.wait()
         http, self._http = self._http, None

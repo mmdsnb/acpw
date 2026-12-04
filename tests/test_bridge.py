@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
@@ -315,5 +316,25 @@ def test_bridge_feeds_watchdog_on_activity() -> None:
             assert ticks >= 2
         finally:
             await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_read_allocated_handles_early_process_exit() -> None:
+    """ssh 提前退出（如 DNS 失败）时 _read_allocated 应返回 None，不能抛 ProcessLookupError。"""
+
+    async def run() -> None:
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"))
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            "import sys; print('ssh: failed', file=sys.stderr); sys.exit(255)",
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        remote = await bridge._read_allocated(proc)
+        assert remote is None
+        assert proc.returncode == 255
 
     asyncio.run(run())

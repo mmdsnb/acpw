@@ -51,7 +51,7 @@ from acp.schema import (
     UserMessageChunk,
 )
 
-from acpw.config import Backend, BridgeConfig, save_backends
+from acpw.config import Backend, save_backends
 from acpw.proxy.agent import YOLO_MODE_ID, ProxyAgent
 from acpw.proxy.backend import BackendClient
 from acpw.store import Store
@@ -386,7 +386,7 @@ def test_close_session_delete_session_and_cancel_permission_cleanup(tmp_path: Pa
     gate = asyncio.Event()
     client = _StubClient(block_permission=gate)
     backend_client = _StubBackendClient(delete_supported=False)
-    agent = ProxyAgent([Backend("a", ["echo"], bridge=BridgeConfig(name="front", host="h"))], store)
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
     agent.on_connect(client)
     agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
 
