@@ -821,17 +821,17 @@ class ProxyAgent:
         if header:
             lines.append(header)
         elif current:
-            lines.append(f"当前模型: {current}")
+            lines.append(f"当前模型: `{current}`")
         grouped: dict[str, list[_ModelEntry]] = {}
         for e in entries:
             grouped.setdefault(e.backend, []).append(e)
         for bname, items in grouped.items():
-            lines.append(f"\n[{bname}]")
+            lines.append(f"\n### {bname}\n")
             for e in items:
-                mark = "*" if e.full_value == current else " "
-                suffix = f" ({e.label})" if e.label != e.full_value else ""
-                lines.append(f"{mark} {e.index}. {e.full_value}{suffix}")
-        lines.append("\n切换用法: /acpw:model <序号 | 后端名 | 后端/模型 | 关键词>")
+                suffix = f" — {e.label}" if e.label != e.full_value else ""
+                cur = " **(当前)**" if e.full_value == current else ""
+                lines.append(f"- `{e.index}` `{e.full_value}`{suffix}{cur}")
+        lines.append("\n切换用法: `/acpw:model <序号 | 后端名 | 后端/模型 | 关键词>`")
         return "\n".join(lines)
 
     async def _maybe_handle_acpw_command(self, session_id: str, text: str) -> bool:
@@ -850,7 +850,7 @@ class ProxyAgent:
         if arg and not _CMD_ARG_TOKEN_RE.match(arg):
             return False
         names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
-        await self._notify(session_id, f"未知的 ACPW 命令: /acpw:{cmd}\n可用命令: {names}")
+        await self._notify(session_id, f"未知的 ACPW 命令: `/acpw:{cmd}`\n\n可用命令: {names}")
         return True
 
     async def _handle_model_command(self, session_id: str, arg: str) -> bool:
@@ -885,7 +885,7 @@ class ProxyAgent:
             elif arg.isdigit():
                 await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:model 查看列表。")
             else:
-                await self._notify(session_id, f"未找到匹配的模型或后端: {arg}\n发送 /acpw:model 查看可用列表。")
+                await self._notify(session_id, f"未找到匹配的模型或后端: `{arg}`\n\n发送 `/acpw:model` 查看可用列表。")
             return True
 
         if target is None:
@@ -967,13 +967,14 @@ class ProxyAgent:
             lines.append(header)
         else:
             proxy_tag = " [ACPW 代理放通]" if sess.yolo and not _has_native_yolo_session(sess) else ""
-            lines.append(f"当前模式: {current}{proxy_tag}")
+            lines.append(f"当前模式: `{current}`{proxy_tag}")
+        lines.append("")
         for e in entries:
-            mark = "*" if e.mode_id == current else " "
-            label = f"{e.mode_id} ({e.name})" if e.name.lower() != e.mode_id.lower() else e.mode_id
+            label = f"`{e.mode_id}` ({e.name})" if e.name.lower() != e.mode_id.lower() else f"`{e.mode_id}`"
             desc = f" — {e.description}" if e.description else ""
-            lines.append(f"{mark} {e.index}. {label}{desc}")
-        lines.append("\n切换用法: /acpw:mode <序号 | 模式 ID | 名称 | yolo>")
+            cur = " **(当前)**" if e.mode_id == current else ""
+            lines.append(f"- `{e.index}` {label}{desc}{cur}")
+        lines.append("\n切换用法: `/acpw:mode <序号 | 模式 ID | 名称 | yolo>`")
         return "\n".join(lines)
 
     async def _handle_mode_command(self, session_id: str, arg: str) -> bool:
@@ -1002,7 +1003,7 @@ class ProxyAgent:
             if arg.isdigit():
                 await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:mode 查看列表。")
             else:
-                await self._notify(session_id, f"未找到匹配的模式: {arg}\n发送 /acpw:mode 查看可用列表。")
+                await self._notify(session_id, f"未找到匹配的模式: `{arg}`\n\n发送 `/acpw:mode` 查看可用列表。")
             return True
 
         if target is None:
@@ -1038,7 +1039,7 @@ class ProxyAgent:
         if not arg:
             current = self._store.get_title(session_id)
             head = f"当前标题: {current}" if current else "当前会话尚未设置标题。"
-            await self._notify(session_id, f"{head}\n用法: /acpw:rename <新标题>")
+            await self._notify(session_id, f"{head}\n\n用法: `/acpw:rename <新标题>`")
             return True
         try:
             resp = await self.set_session_title(session_id, arg)
@@ -1062,7 +1063,7 @@ class ProxyAgent:
             ensure_err = str(exc)
 
         title = self._store.get_title(session_id)
-        session_line = f"{session_id} ({title})" if title else session_id
+        session_line = f"`{session_id}` ({title})" if title else f"`{session_id}`"
 
         backend_alive = self._backend is not None and self._backend.alive
         if ensure_err:
@@ -1090,9 +1091,9 @@ class ProxyAgent:
         entries, current_mode = self._mode_entries(sess)
         mode_match = next((e for e in entries if e.mode_id == current_mode), None)
         if mode_match is not None and mode_match.name.lower() != mode_match.mode_id.lower():
-            mode_text = f"{mode_match.mode_id} ({mode_match.name})"
+            mode_text = f"`{mode_match.mode_id}` ({mode_match.name})"
         else:
-            mode_text = current_mode or "default"
+            mode_text = f"`{current_mode or 'default'}`"
         if sess.yolo and not _has_native_yolo_session(sess):
             mode_text += " [ACPW 代理放通]"
 
@@ -1101,12 +1102,12 @@ class ProxyAgent:
         turns_text = f"{turns}（含历史压缩摘要）" if compacted else str(turns)
 
         lines = [
-            f"会话: {session_line}",
-            f"后端: {self._name}（{bstate}{bridge_note}）",
-            f"模型: {model_text}",
-            f"模式: {mode_text}",
-            f"轮次: {turns_text}",
-            f"目录: {sess.cwd}",
+            f"- **会话**: {session_line}",
+            f"- **后端**: `{self._name}`（{bstate}{bridge_note}）",
+            f"- **模型**: `{model_text}`",
+            f"- **模式**: {mode_text}",
+            f"- **轮次**: {turns_text}",
+            f"- **目录**: `{sess.cwd}`",
         ]
         await self._notify(session_id, "\n".join(lines))
         return True

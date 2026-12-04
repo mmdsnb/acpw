@@ -582,8 +582,9 @@ def test_acpw_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
         assert resp.stop_reason == "end_turn"
         assert backend_client.prompt_calls == []
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
-        assert "* 1. a/provider/m1" in msg
-        assert "  2. a/provider/m2" in msg
+        assert "### a\n\n- `1` `a/provider/m1`" in msg
+        assert "**(当前)**" in msg
+        assert "\n- `2` `a/provider/m2`" in msg
 
         # 按序号切换同后端模型，推送 ConfigOptionUpdate 且不写入历史
         client.updates.clear()
@@ -694,8 +695,9 @@ def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
         client.updates.clear()
         await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode")])
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
-        assert "当前模式: plan" in msg
-        assert "bypassPermissions (YOLO)" in msg
+        assert "当前模式: `plan`" in msg
+        assert "\n- `1` `default`\n- `2` `plan` **(当前)**" in msg
+        assert "`bypassPermissions` (YOLO)" in msg
 
         client.updates.clear()
         await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode yolo")])
@@ -709,11 +711,11 @@ def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
         client.updates.clear()
         await agent.prompt(vsid, [TextContentBlock(text="/acpw:status")])
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
-        assert f"{vsid} (排查超时问题)" in msg
-        assert "后端: agy" in msg
-        assert "模型: agy/gemini-2.5-pro" in msg
-        assert "模式: bypassPermissions (YOLO) [ACPW 代理放通]" in msg
-        assert f"目录: {tmp_path}" in msg
+        assert f"- **会话**: `{vsid}` (排查超时问题)" in msg
+        assert "- **后端**: `agy`" in msg
+        assert "- **模型**: `agy/gemini-2.5-pro`" in msg
+        assert "- **模式**: `bypassPermissions` (YOLO) [ACPW 代理放通]" in msg
+        assert f"- **目录**: `{tmp_path}`" in msg
 
         # 5. /acpw:mode 1 切回 default，关闭代理 YOLO
         client.updates.clear()

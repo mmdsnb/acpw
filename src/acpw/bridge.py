@@ -4,12 +4,13 @@
 - 生命周期跟随宿主进程（acpw），端口与随机 token 仅存在于内存中，不落状态文件。
 - 每个会话分配独立随机路径 token（/mcp/<token>），同时完成鉴权与 session_id 路由。
 - 上游 ACP 客户端声明了 fs/terminal 能力时，优先翻译为上游的 read_text_file / write_text_file /
-  create_terminal 等反向调用；未声明或协议无对应方法（如 fs_list）时降级为本机执行。
+  create_terminal 等反向调用；未声明或协议无对应方法（如 fs_list、二进制图片读取）时降级为本机执行。
 """
 
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import ctypes
 import itertools
@@ -36,7 +37,16 @@ from acpw.config import Backend, BridgeConfig
 from acpw.log import log
 
 MAX_OUTPUT = 60000
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
 MAX_BODY_BYTES = 10 * 1024 * 1024
+_IMAGE_MIME_TYPES: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".bmp": "image/bmp",
+}
 ALLOCATED = re.compile(r"Allocated port (\d+) for remote forward")
 START_TIMEOUT = 20.0
 DEFAULT_APPROVAL_TIMEOUT = 25.0
@@ -54,7 +64,7 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "fs_read",
         "description": (
-            "读取用户本机上的文本文件，返回文件内容。"
+            "读取用户本机上的文本或图片文件（支持 png/jpg/jpeg/gif/webp/bmp，图片以 MCP ImageContent 返回）。"
             "用户的真实工作区文件位于用户本机，请优先使用本工具而不是你所在远端机器的本地读文件工具。"
         ),
         "inputSchema": {
@@ -126,6 +136,41 @@ def _approval_timeout(delegate: AcpBridgeDelegate | None) -> float:
 
 def _clip(text: str) -> str:
     return text if len(text) <= MAX_OUTPUT else text[:MAX_OUTPUT] + f"\n...[truncated {len(text) - MAX_OUTPUT} chars]"
+
+
+def _max_image_bytes() -> int:
+    raw = os.environ.get("ACPW_BRIDGE_MAX_IMAGE_BYTES")
+    if not raw:
+        return MAX_IMAGE_BYTES
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return MAX_IMAGE_BYTES
+
+
+def _image_mime_type(path: str) -> str | None:
+    _, ext = os.path.splitext(path)
+    return _IMAGE_MIME_TYPES.get(ext.lower())
+
+
+def _read_local_image(path: str, mime_type: str) -> list[dict[str, Any]]:
+    limit = _max_image_bytes()
+    size = os.path.getsize(path)
+    if size > limit:
+        raise ValueError(f"image too large ({size} bytes > {limit} bytes): {path}")
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"image too large (> {limit} bytes): {path}")
+    encoded = base64.b64encode(data).decode("ascii")
+    return [
+        {"type": "image", "data": encoded, "mimeType": mime_type},
+        {"type": "text", "text": f"image: {path} ({mime_type}, {len(data)} bytes)"},
+    ]
+
+
+def _text_content(text: str) -> list[dict[str, Any]]:
+    return [{"type": "text", "text": text}]
 
 
 def _read_local_file(path: str, line: int | None, limit: int | None) -> str:
@@ -250,9 +295,13 @@ async def _call_tool(
     *,
     session_id: str | None = None,
     delegate: AcpBridgeDelegate | None = None,
-) -> str:
+) -> list[dict[str, Any]]:
     if name == "fs_read":
         path = str(args.get("path", ""))
+        mime = _image_mime_type(path)
+        if mime is not None:
+            # ACP fs/read_text_file 仅支持 UTF-8 文本；图片直接本机按二进制读并以 MCP ImageContent 返回
+            return await asyncio.to_thread(_read_local_image, path, mime)
         line = int(args["line"]) if args.get("line") is not None else None
         limit = int(args["limit"]) if args.get("limit") is not None else None
         if delegate is not None and session_id is not None and delegate.can_read:
@@ -261,8 +310,8 @@ async def _call_tool(
                 _approval_timeout(delegate),
                 "fs_read",
             )
-            return _clip(resp.content)
-        return await asyncio.to_thread(_read_local_file, path, line, limit)
+            return _text_content(_clip(resp.content))
+        return _text_content(await asyncio.to_thread(_read_local_file, path, line, limit))
 
     if name == "fs_write":
         path = str(args.get("path", ""))
@@ -273,20 +322,20 @@ async def _call_tool(
                 _approval_timeout(delegate),
                 "fs_write",
             )
-            return f"wrote {len(content)} chars to {path}"
-        return await asyncio.to_thread(_write_local_file, path, content)
+            return _text_content(f"wrote {len(content)} chars to {path}")
+        return _text_content(await asyncio.to_thread(_write_local_file, path, content))
 
     if name == "fs_list":
         path = str(args.get("path", ""))
-        return await asyncio.to_thread(_list_local_dir, path)
+        return _text_content(await asyncio.to_thread(_list_local_dir, path))
 
     if name == "shell":
         cmd = str(args.get("command", ""))
         cwd = str(args["cwd"]) if args.get("cwd") else None
         timeout = max(1, int(args.get("timeout") or 30))
         if delegate is not None and session_id is not None and delegate.can_terminal:
-            return await _run_acp_shell(delegate, session_id, cmd, cwd, timeout)
-        return await _run_local_shell(cmd, cwd, timeout)
+            return _text_content(await _run_acp_shell(delegate, session_id, cmd, cwd, timeout))
+        return _text_content(await _run_local_shell(cmd, cwd, timeout))
 
     raise ValueError(f"unknown tool {name}")
 
@@ -298,7 +347,7 @@ async def _call_tool_with_activity(
     session_id: str | None = None,
     delegate: AcpBridgeDelegate | None = None,
     heartbeat_interval: float = ACTIVITY_HEARTBEAT_INTERVAL,
-) -> str:
+) -> list[dict[str, Any]]:
     cb = delegate.on_activity if delegate is not None else None
     if cb is not None:
         cb()
@@ -342,13 +391,13 @@ async def _handle(
     if method == "tools/call":
         params = msg.get("params") or {}
         try:
-            text = await _call_tool_with_activity(
+            content = await _call_tool_with_activity(
                 str(params.get("name", "")),
                 params.get("arguments") or {},
                 session_id=session_id,
                 delegate=delegate,
             )
-            result: dict[str, Any] = {"content": [{"type": "text", "text": text}], "isError": False}
+            result: dict[str, Any] = {"content": content, "isError": False}
         except Exception as exc:
             result = {"content": [{"type": "text", "text": f"error: {exc}"}], "isError": True}
         return {"jsonrpc": "2.0", "id": msg_id, "result": result}

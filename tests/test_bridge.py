@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import sys
 from pathlib import Path
@@ -336,5 +337,84 @@ def test_bridge_read_allocated_handles_early_process_exit() -> None:
         remote = await bridge._read_allocated(proc)
         assert remote is None
         assert proc.returncode == 255
+
+    asyncio.run(run())
+
+
+def test_bridge_fs_read_returns_image_content_for_images(tmp_path: Path, monkeypatch: Any) -> None:
+    """图片文件走本机二进制读取并返回 MCP ImageContent，不经上游 read_text_file；超限报错；SVG 仍走文本。"""
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc``\xf8"
+        b"\xff\xff?\x00\x05\xfe\x02\xfe\xa7\x35\x81\x84\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    img_path = tmp_path / "shot.PNG"
+    img_path.write_bytes(png_bytes)
+    svg_path = tmp_path / "icon.svg"
+    svg_path.write_text("<svg/>", encoding="utf-8")
+
+    async def run() -> None:
+        fake = _FakeAcpClient()
+        delegate = AcpBridgeDelegate(client=fake, can_read=True)
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"), delegate=delegate)
+        try:
+            url = await bridge.local_url("acpw-1")
+
+            # 图片文件返回 MCP ImageContent，且不调用上游 read_text_file
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "fs_read", "arguments": {"path": str(img_path)}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is False
+            assert res["content"][0]["type"] == "image"
+            assert res["content"][0]["mimeType"] == "image/png"
+            assert base64.b64decode(res["content"][0]["data"]) == png_bytes
+            assert res["content"][1]["type"] == "text"
+            assert "image/png" in res["content"][1]["text"]
+            assert fake.calls == []
+
+            # 超出大小上限返回 isError=True
+            monkeypatch.setenv("ACPW_BRIDGE_MAX_IMAGE_BYTES", "16")
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": "fs_read", "arguments": {"path": str(img_path)}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is True
+            assert "image too large" in res["content"][0]["text"]
+
+            # SVG 仍是文本，照常委派给上游 read_text_file
+            code, body = await asyncio.to_thread(
+                _post,
+                url,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/call",
+                    "params": {"name": "fs_read", "arguments": {"path": str(svg_path)}},
+                },
+            )
+            assert code == 200
+            res = json.loads(body)["result"]
+            assert res["isError"] is False
+            assert res["content"][0]["type"] == "text"
+            assert fake.calls == [("read_text_file", ("acpw-1", str(svg_path), None, None))]
+        finally:
+            await bridge.close()
 
     asyncio.run(run())
