@@ -1,6 +1,6 @@
 [project]
 name = "acpw"
-version = "0.0.9"
+version = "0.0.10"
 description = "ACP session-keeping proxy: one session for the client, swappable ACP backends with context rebuild"
 readme = "README.md"
 license = "MIT"
