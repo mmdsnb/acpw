@@ -541,6 +541,7 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:mode",
             "acpw:rename",
             "acpw:retry",
+            "acpw:sync",
         ]
 
         sess = agent._get_session(created.session_id)
@@ -564,11 +565,12 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:mode",
             "acpw:rename",
             "acpw:retry",
+            "acpw:sync",
             "model",
             "compact",
         ]
         assert "查看当前会话状态" in merged[0].description
-        assert merged[5].description == "backend native"
+        assert merged[6].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
@@ -973,7 +975,7 @@ def test_load_session_preserves_backend_commands_during_suppressed_restore(
         cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
         assert len(cmd_updates) == 1
         names = [c.name for c in cmd_updates[0].available_commands]
-        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "acpw:retry", "compact"]
+        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "acpw:retry", "acpw:sync", "compact"]
         await agent.shutdown()
 
     asyncio.run(run())
@@ -1036,6 +1038,7 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
             "acpw:mode",
             "acpw:rename",
             "acpw:retry",
+            "acpw:sync",
             "new_cmd",
         ]
         await agent.shutdown()
@@ -1319,3 +1322,230 @@ def test_load_session_replays_summary_plus_recent_turns(tmp_path: Path, monkeypa
     asyncio.run(run3())
     assert len([u for _, u in client3.updates if isinstance(u, UserMessageChunk)]) == 12
     assert not any("已省略更早的" in u.content.text for _, u in client3.updates if isinstance(u, AgentMessageChunk))
+
+
+def test_acpw_sync_alias_binding_auto_switch_and_unbind(tmp_path: Path, monkeypatch: Any) -> None:
+    """/acpw:sync 列出并绑定会话、自动切到目标后端/模型、回显最近 5 条消息、跨端续聊，且 delete 别名只解绑不删本体。"""
+    import os
+
+    from acp.schema import (
+        ConfigOptionUpdate,
+        CurrentModeUpdate,
+        Implementation,
+        SessionConfigOptionSelect,
+        SessionConfigSelectOption,
+        SessionInfoUpdate,
+        SessionMode,
+        SessionModeState,
+        UserMessageChunk,
+    )
+
+    db = tmp_path / "acpw.db"
+    store = Store(db)
+    cwd = str(tmp_path)
+
+    # 预先在 Toad 侧建立会话 root（后端 b + 模型 b-pro + 标题 + 3 轮共 6 条消息）
+    root = store.claim_vsid(cwd)
+    store.set_title(root, "Toad 原会话")
+    store.set_model_choice(root, "b", "b-pro")
+    store.set_mode(root, "bypassPermissions")
+    store.touch(root, "b", os.getpid(), client_vsid=root, client_name="toad")
+    for i in range(1, 4):
+        store.add_message(root, i, "user", f"用户消息{i}")
+        store.add_message(root, i, "assistant", f"助手回复{i}")
+        store.record_turn(root, i, "end_turn")
+
+    # 另一目录的历史会话（验证 /acpw:sync all）
+    other = store.claim_vsid("/other/repo")
+    store.set_title(other, "其他项目")
+    store.add_message(other, 1, "user", "别的项目问题")
+    store.add_message(other, 1, "assistant", "别的项目回答")
+    store.touch(other, "a", os.getpid(), client_vsid=other, client_name="toad")
+
+    spawned: list[str] = []
+    prompts_by_backend: dict[str, list[str]] = {"a": [], "b": []}
+    model_sets: list[tuple[str, str]] = []
+
+    class _DualBackendClient(_StubBackendClient):
+        def __init__(self, name: str, proxy: ProxyAgent) -> None:
+            super().__init__()
+            self.name = name
+            self._proxy = proxy
+            self._current_model = f"{name}-default"
+            self._n = 0
+
+        def _opts(self) -> list[Any]:
+            return [
+                SessionConfigOptionSelect(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    type="select",
+                    current_value=self._current_model,
+                    options=[
+                        SessionConfigSelectOption(value=f"{self.name}-default", name=f"{self.name} Default"),
+                        SessionConfigSelectOption(value=f"{self.name}-pro", name=f"{self.name} Pro"),
+                    ],
+                )
+            ]
+
+        async def new_session(self, cwd: str, mcp_servers: Any = None, **kw: Any) -> NewSessionResponse:
+            self._n += 1
+            return NewSessionResponse(
+                session_id=f"{self.name}-s{self._n}",
+                modes=SessionModeState(
+                    current_mode_id="default",
+                    available_modes=[SessionMode(id="default", name="Default")],
+                ),
+                config_options=self._opts(),
+            )
+
+        async def set_config_option(self, config_id: str, session_id: str, value: str | bool) -> Any:
+            if config_id == "model" and isinstance(value, str):
+                self._current_model = value
+                model_sets.append((self.name, value))
+            return SetSessionConfigOptionResponse(config_options=self._opts())
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            text = "".join(getattr(b, "text", "") for b in prompt)
+            prompts_by_backend[self.name].append(text)
+            if "你正在接续一个被中断或切换后端的会话" in text:
+                return PromptResponse(stop_reason="end_turn")
+            await self._proxy.forward_update(
+                session_id,
+                AgentMessageChunk(content=TextContentBlock(text=f"[{self.name}/{self._current_model}] 收到: {text}")),
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+    class _DualProc(_StubBackendProc):
+        def __init__(self, cmd: list[str], proxy: ProxyAgent) -> None:
+            name = cmd[0]
+            spawned.append(name)
+            super().__init__(_DualBackendClient(name, proxy))
+
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", _DualProc)
+    monkeypatch.setattr("acpw.proxy.agent.probe_models", lambda *_a, **_k: asyncio.sleep(0, result=None))
+
+    backends = [Backend("a", ["a"]), Backend("b", ["b"])]
+    client_zed = _StubClient()
+    agent_zed = ProxyAgent(backends, store, backend_name="a")
+    agent_zed.on_connect(client_zed)
+
+    async def run() -> None:
+        # Zed 连接时默认在后端 a
+        await agent_zed.initialize(
+            protocol_version=PROTOCOL_VERSION,
+            client_info=Implementation(name="zed", title="Zed", version="0.1"),
+        )
+        created = await agent_zed.new_session(cwd=cwd)
+        zed_vsid = created.session_id
+        assert zed_vsid != root
+
+        # 1) /acpw:sync 默认列出当前目录的非空历史会话
+        client_zed.updates.clear()
+        await agent_zed.prompt(zed_vsid, [TextContentBlock(text="/acpw:sync")])
+        list_text = client_zed.updates[-1][1].content.text
+        assert root in list_text and "Toad 原会话" in list_text
+        assert other not in list_text  # 同目录过滤
+
+        # 2) /acpw:sync all 列出所有目录
+        client_zed.updates.clear()
+        await agent_zed.prompt(zed_vsid, [TextContentBlock(text="/acpw:sync all")])
+        all_text = client_zed.updates[-1][1].content.text
+        assert root in all_text and other in all_text
+
+        # 3) 执行 /acpw:sync root：绑定别名、自动切到后端 b + 模型 b-pro + 代理 YOLO，回显最近 5 条消息
+        client_zed.updates.clear()
+        await agent_zed.prompt(zed_vsid, [TextContentBlock(text=f"/acpw:sync {root}")])
+        assert store.resolve_vsid(zed_vsid) == root
+        assert store.is_alias(zed_vsid)
+        assert agent_zed._name == "b"
+        assert ("b", "b-pro") in model_sets
+        # 客户端收到全部通知且 session_id 仍为 Zed 认识的 zed_vsid
+        assert all(sid == zed_vsid for sid, _ in client_zed.updates)
+        assert any(isinstance(u, ConfigOptionUpdate) for _, u in client_zed.updates)
+        assert any(
+            isinstance(u, CurrentModeUpdate) and u.current_mode_id == "bypassPermissions"
+            for _, u in client_zed.updates
+        )
+        assert any(isinstance(u, SessionInfoUpdate) and u.title == "Toad 原会话" for _, u in client_zed.updates)
+        notice = [u.content.text for _, u in client_zed.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "会话已同步" in notice and root in notice and "b/b-pro" in notice
+        # 共 6 条消息，回显最近 5 条（不含第 1 条 用户消息1，含 助手回复1..助手回复3）
+        assert "最近 5 条消息" in notice
+        assert "用户消息1" not in notice
+        assert "助手回复1" in notice and "助手回复3" in notice
+        # 后端 b 收到了交接历史
+        assert any("用户消息3" in p for p in prompts_by_backend["b"])
+
+        # 4) 在 Zed (zed_vsid) 继续对话：消息落库到 root，回复仍发给 zed_vsid
+        client_zed.updates.clear()
+        resp = await agent_zed.prompt(zed_vsid, [TextContentBlock(text="Zed 续聊消息")])
+        assert resp.stop_reason == "end_turn"
+        assert store.last_turn(root) == 4
+        assert store.history(root)[-2] == ("user", "Zed 续聊消息")
+        assert "[b/b-pro] 收到: Zed 续聊消息" in store.history(root)[-1][1]
+        # /acpw:sync 不会在 session/list 中暴露重复别名
+        listed = await agent_zed.list_sessions()
+        listed_ids = [s.session_id for s in listed.sessions]
+        assert root in listed_ids and zed_vsid not in listed_ids
+
+        # 5) 另一端（外部进程）直接向 root 推进第 5 轮，Zed 窗口不重开直接再发消息时应自动重建后端上下文
+        store.add_message(root, 5, "user", "Toad 切回追加")
+        store.add_message(root, 5, "assistant", "Toad 回复")
+        store.record_turn(root, 5, "end_turn")
+        before_b_prompts = len(prompts_by_backend["b"])
+        await agent_zed.prompt(zed_vsid, [TextContentBlock(text="Zed 第6轮")])
+        new_b_prompts = prompts_by_backend["b"][before_b_prompts:]
+        assert any("Toad 切回追加" in p for p in new_b_prompts)
+        assert store.last_turn(root) == 6
+
+        # 6) 已有对话的规范会话禁止 /acpw:sync 覆盖；但第三端空会话可链式同步到 zed_vsid（别名）
+        third = await agent_zed.new_session(cwd=cwd)
+        third_vsid = third.session_id
+        # 确认 claim_vsid 不撞别名
+        assert third_vsid != zed_vsid and third_vsid != root
+        await agent_zed.prompt(third_vsid, [TextContentBlock(text=f"/acpw:sync {zed_vsid}")])
+        assert store.resolve_vsid(third_vsid) == root
+        eps = {ep.vsid: ep for ep in store.session_endpoints(root)}
+        assert eps[zed_vsid].parent_vsid == root
+        assert eps[third_vsid].parent_vsid == zed_vsid
+
+        # 7) 重开 Zed 别名会话（load_session(zed_vsid)）：用 zed_vsid 回放 root 的全部最新历史
+        client_zed.updates.clear()
+        await agent_zed.load_session(cwd=cwd, session_id=zed_vsid)
+        replayed_users = [
+            u.content.text for sid, u in client_zed.updates if sid == zed_vsid and isinstance(u, UserMessageChunk)
+        ]
+        assert "Zed 续聊消息" in replayed_users and "Zed 第6轮" in replayed_users
+
+        # 8) delete_session 删除别名 zed_vsid：只解除绑定、将子别名 third_vsid 重挂到 root，不删 root 本体及历史！
+        await agent_zed.delete_session(zed_vsid)
+        assert not store.is_alias(zed_vsid)
+        assert store.session_exists(root)
+        assert store.last_turn(root) == 6
+        eps_after = {ep.vsid: ep for ep in store.session_endpoints(root)}
+        assert zed_vsid not in eps_after
+        assert eps_after[third_vsid].parent_vsid == root
+
+        # 9) 已有消息的规范会话拒绝直接被 /acpw:sync 覆盖
+        client_zed.updates.clear()
+        # 创建一个已有消息的普通会话
+        non_empty = await agent_zed.new_session(cwd=cwd)
+        await agent_zed.prompt(non_empty.session_id, [TextContentBlock(text="普通对话")])
+        client_zed.updates.clear()
+        await agent_zed.prompt(non_empty.session_id, [TextContentBlock(text=f"/acpw:sync {root}")])
+        assert "已有对话记录" in client_zed.updates[-1][1].content.text
+        assert not store.is_alias(non_empty.session_id)
+
+        # 10) 自然语言 /acpw:sync 放行给 LLM
+        await agent_zed.prompt(non_empty.session_id, [TextContentBlock(text="/acpw:sync 这个命令怎么用？")])
+        assert store.history(non_empty.session_id)[-2][1] == "/acpw:sync 这个命令怎么用？"
+
+        await agent_zed.shutdown()
+
+    asyncio.run(run())

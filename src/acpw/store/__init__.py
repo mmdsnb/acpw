@@ -1,5 +1,5 @@
 from __future__ import annotations
 
-from acpw.store.db import Store, default_home
+from acpw.store.db import SessionEndpoint, Store, default_home
 
-__all__ = ["Store", "default_home"]
+__all__ = ["SessionEndpoint", "Store", "default_home"]

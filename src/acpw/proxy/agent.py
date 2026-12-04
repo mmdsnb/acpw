@@ -123,12 +123,20 @@ ACPW_RETRY_COMMAND = AvailableCommand(
     name="acpw:retry",
     description="回退上一轮并重发最后一条用户消息（用法: /acpw:retry）",
 )
+ACPW_SYNC_COMMAND = AvailableCommand(
+    name="acpw:sync",
+    description=(
+        "列出可同步会话，或将当前会话绑定到已有会话以跨端续聊（用法: /acpw:sync [all | 会话ID | 序号 | 关键词]）"
+    ),
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[all | session_id | index | keyword]")),
+)
 ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_STATUS_COMMAND,
     ACPW_MODEL_COMMAND,
     ACPW_MODE_COMMAND,
     ACPW_RENAME_COMMAND,
     ACPW_RETRY_COMMAND,
+    ACPW_SYNC_COMMAND,
 )
 _ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
 _CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
@@ -157,6 +165,7 @@ class _Session:
 
     vsid: str
     cwd: str
+    canonical_vsid: str = ""
     bsid: str | None = None
     turn: int = 0
     needs_rebuild: bool = False
@@ -172,6 +181,11 @@ class _Session:
     perm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
     assistant_buf: list[str] = field(default_factory=list)
     pending_break: bool = False
+    last_sync_list: list[str] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        if not self.canonical_vsid:
+            self.canonical_vsid = self.vsid
 
 
 class ProxyAgent:
@@ -195,6 +209,7 @@ class ProxyAgent:
         self._explicit_backend = explicit_backend
         self._client: Any = None
         self._client_caps: ClientCapabilities | None = None
+        self._client_name: str = ""
         self._backend: BackendProcess | None = None
         self._init_kwargs: dict[str, Any] | None = None
         self._sessions: dict[str, _Session] = {}
@@ -222,6 +237,7 @@ class ProxyAgent:
         self, protocol_version: int, client_capabilities: Any = None, client_info: Any = None, **kw: Any
     ) -> InitializeResponse:
         self._client_caps = cast(ClientCapabilities, client_capabilities) if client_capabilities is not None else None
+        self._client_name = _extract_client_name(client_info)
         self._sync_bridge_delegate()
         self._init_kwargs = {
             "protocol_version": protocol_version,
@@ -295,6 +311,7 @@ class ProxyAgent:
             vsid = self._store.claim_vsid(cwd)
             sess = _Session(
                 vsid=vsid,
+                canonical_vsid=vsid,
                 cwd=cwd,
                 additional_directories=additional_directories,
                 mcp_servers=mcp_servers,
@@ -305,7 +322,7 @@ class ProxyAgent:
             self._bind(sess, created.session_id)
             sess.native_modes = created.modes
             sess.native_config_options = list(created.config_options) if created.config_options is not None else None
-            self._store.touch(vsid, self._name, os.getpid())
+            self._touch(vsid)
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
             self._record_default_model(vsid, self._name, created.config_options)
@@ -328,9 +345,12 @@ class ProxyAgent:
         system_prompt: Any = None,
         config_options: list[Any] | None = None,
     ) -> _Session:
-        resolved_cwd = cwd or self._store.get_cwd(session_id) or "."
-        self._store.add_session(session_id, resolved_cwd)
+        canonical = self._store.resolve_vsid(session_id)
+        resolved_cwd = cwd or self._store.get_cwd(canonical) or "."
+        self._store.add_session(canonical, resolved_cwd)
         sess = self._get_session(session_id, cwd=resolved_cwd)
+        sess.canonical_vsid = canonical
+        sess.turn = max(sess.turn, self._store.last_turn(canonical))
         if additional_directories is not None:
             sess.additional_directories = additional_directories
         if mcp_servers is not None:
@@ -339,7 +359,7 @@ class ProxyAgent:
             sess.system_prompt = system_prompt
         await self._align_backend_for_restore(session_id)
         await self._ensure_session(session_id)
-        self._store.touch(session_id, self._name, os.getpid())
+        self._touch(session_id)
         await self._probe_missing(sess.cwd)
         if config_options:
             await self._apply_initial_config_options(session_id, config_options)
@@ -363,8 +383,9 @@ class ProxyAgent:
             system_prompt=system_prompt,
             config_options=config_options,
         )
+        canonical = sess.canonical_vsid
         if self._client is not None:
-            items, omitted = self._store.replay_window(session_id, self._load_max_turns)
+            items, omitted = self._store.replay_window(canonical, self._load_max_turns)
             if omitted > 0:
                 await self._client.session_update(
                     session_id,
@@ -400,7 +421,7 @@ class ProxyAgent:
                             session_id,
                             AgentMessageChunk(content=TextContentBlock(text=f"【历史压缩摘要】\n{summary}")),
                         )
-            title = self._store.get_title(session_id)
+            title = self._store.get_title(canonical)
             if title is not None:
                 await self._client.session_update(session_id, SessionInfoUpdate(title=title))
         self._schedule_commands_update(session_id)
@@ -470,9 +491,14 @@ class ProxyAgent:
         return CloseSessionResponse()
 
     async def delete_session(self, session_id: str, **kw: Any) -> DeleteSessionResponse:
-        await self._teardown_session(session_id, delete_remote=True)
-        self._store.purge([session_id])
-        log(f"delete_session {session_id}")
+        is_alias = self._store.is_alias(session_id)
+        await self._teardown_session(session_id, delete_remote=not is_alias)
+        unbound = self._store.unbind_alias(session_id)
+        if unbound is not None:
+            log(f"delete_session {session_id}: unbound alias from {unbound}")
+        else:
+            self._store.purge([session_id])
+            log(f"delete_session {session_id}")
         return DeleteSessionResponse()
 
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
@@ -493,8 +519,16 @@ class ProxyAgent:
         elif await self._maybe_handle_acpw_command(session_id, raw_text):
             return PromptResponse(stop_reason="end_turn")
 
+        canonical = sess.canonical_vsid
+        db_last_turn = self._store.last_turn(canonical)
+        if sess.bsid is not None and not sess.needs_rebuild and db_last_turn > sess.turn:
+            # 另一客户端进程推进了同一规范会话：重置本进程陈旧的后端上下文，确保接续最新历史
+            log(f"session {canonical} advanced externally ({sess.turn} -> {db_last_turn}); rebuilding backend")
+            await self._reset_remote_session(sess, delete_remote=False)
+            sess.needs_rebuild = True
+
         stored_text = _prompt_text(prompt)
-        turn = max(sess.turn, self._store.last_turn(session_id)) + 1
+        turn = max(sess.turn, db_last_turn) + 1
         sess.turn = turn
         sess.busy = True
         saved = False
@@ -502,9 +536,9 @@ class ProxyAgent:
             try:
                 # 先确保会话已建立（必要时交接此前历史），再把本轮消息落库，避免当前指令在交接中被重复注入
                 await self._ensure_session(session_id)
-                self._store.add_message(session_id, turn, "user", stored_text)
+                self._store.add_message(canonical, turn, "user", stored_text)
                 saved = True
-                self._store.touch(session_id, self._name, os.getpid())
+                self._touch(session_id)
                 backend = self._require_backend()
                 assert sess.bsid is not None
                 outgoing_prompt = prompt
@@ -518,7 +552,7 @@ class ProxyAgent:
             except BackendGone as exc:
                 if is_retry and not saved:
                     # 重试在重建阶段就断连时保留待重发消息，避免下次 /acpw:retry 误退到更早轮次
-                    self._store.add_message(session_id, turn, "user", stored_text)
+                    self._store.add_message(canonical, turn, "user", stored_text)
                 self._flush_assistant(sess)
                 await self._close_turn(sess, turn, str(exc))
                 return PromptResponse(stop_reason="cancelled")
@@ -530,8 +564,8 @@ class ProxyAgent:
             sess.busy = False
 
         self._flush_assistant(sess)
-        self._store.record_turn(session_id, turn, resp.stop_reason)
-        self._store.touch(session_id, self._name, os.getpid())
+        self._store.record_turn(canonical, turn, resp.stop_reason)
+        self._touch(session_id)
         return resp
 
     async def set_config_option(
@@ -559,7 +593,7 @@ class ProxyAgent:
                     config_options=self._synth_options(session_id, sess.native_config_options)
                 )
             sess.yolo = False
-            self._store.set_mode(session_id, value)
+            self._store.set_mode(sess.canonical_vsid, value)
             if _mode_config_option(sess) is None and sess.native_modes is None and value == DEFAULT_FALLBACK_MODE.id:
                 await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
                 return SetSessionConfigOptionResponse(
@@ -578,7 +612,7 @@ class ProxyAgent:
         if is_model:
             chosen = model_option(resp.config_options)
             if chosen is not None:
-                self._store.set_model_choice(session_id, self._name, chosen.current_value)
+                self._store.set_model_choice(sess.canonical_vsid, self._name, chosen.current_value)
         return SetSessionConfigOptionResponse(config_options=self._synth_options(session_id, resp.config_options))
 
     async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
@@ -589,7 +623,7 @@ class ProxyAgent:
             return SetSessionModeResponse()
 
         sess.yolo = False
-        self._store.set_mode(session_id, mode_id)
+        self._store.set_mode(sess.canonical_vsid, mode_id)
         # 后端未声明 modes 且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
         if sess.native_modes is None and mode_id == DEFAULT_FALLBACK_MODE.id:
             await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
@@ -611,8 +645,9 @@ class ProxyAgent:
         title = title.strip()
         if not title:
             raise RequestError(-32602, "title must not be empty")
-        self._store.set_title(session_id, title)
-        log(f"title {session_id}: {title}")
+        canonical = self._db_vsid(session_id)
+        self._store.set_title(canonical, title)
+        log(f"title {canonical}: {title}")
         return SetSessionTitleResponse(title=title)
 
     async def cancel(self, session_id: str, **kw: Any) -> None:
@@ -698,17 +733,18 @@ class ProxyAgent:
         if vsid is None or bsid in self._suppressed_bsids:
             return
         sess = self._sessions.get(vsid)
+        canonical = sess.canonical_vsid if sess is not None else self._store.resolve_vsid(vsid)
         if isinstance(update, SessionUpdateCompactionUpdate):
             if sess is not None:
                 self._flush_assistant(sess)
             summary = None if update.summary is None else "".join(_block_text(b) for b in update.summary)
-            self._store.apply_compaction(vsid, update.compaction_id, status=update.status, summary=summary)
+            self._store.apply_compaction(canonical, update.compaction_id, status=update.status, summary=summary)
             if not self._client_compaction:
                 return
         elif isinstance(update, SessionUpdateCompactionSummaryChunk):
             if sess is not None:
                 self._flush_assistant(sess)
-            self._store.apply_compaction(vsid, update.compaction_id, chunk=_block_text(update.content))
+            self._store.apply_compaction(canonical, update.compaction_id, chunk=_block_text(update.content))
             if not self._client_compaction:
                 return
         elif isinstance(update, ConfigOptionUpdate):
@@ -716,7 +752,7 @@ class ProxyAgent:
                 sess.native_config_options = list(update.config_options)
             chosen = model_option(update.config_options)
             if chosen is not None:
-                self._store.set_model_choice(vsid, self._name, chosen.current_value)
+                self._store.set_model_choice(canonical, self._name, chosen.current_value)
             await self._client.session_update(
                 vsid, ConfigOptionUpdate(config_options=self._synth_options(vsid, update.config_options))
             )
@@ -744,12 +780,12 @@ class ProxyAgent:
                             sess.assistant_buf.append("\n\n")
                     sess.assistant_buf.append(text)
                 else:
-                    self._store.add_message(vsid, self._store.last_turn(vsid), "assistant", text)
+                    self._store.add_message(canonical, self._store.last_turn(canonical), "assistant", text)
         elif isinstance(update, SessionInfoUpdate):
             if update.title is not None:
-                if self._store.get_title(vsid) is not None:
+                if self._store.get_title(canonical) is not None:
                     return  # 用户已命名，标题归 acpw 所有，不让后端覆盖
-                self._store.set_title(vsid, update.title)
+                self._store.set_title(canonical, update.title)
             await self._client.session_update(vsid, update)
             return
         await self._client.session_update(vsid, update)
@@ -840,7 +876,7 @@ class ProxyAgent:
         by_backend = [e for e in entries if e.backend == backend_name]
         if not by_backend:
             return None
-        chosen = self._store.model_choice(vsid, backend_name)
+        chosen = self._store.model_choice(self._db_vsid(vsid), backend_name)
         if chosen:
             for e in by_backend:
                 if e.raw_model == chosen:
@@ -919,6 +955,8 @@ class ProxyAgent:
             return await self._handle_rename_command(session_id, arg)
         if cmd == "status":
             return await self._handle_status_command(session_id, arg)
+        if cmd == "sync":
+            return await self._handle_sync_command(session_id, arg)
         if arg and not _CMD_ARG_TOKEN_RE.match(arg):
             return False
         names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
@@ -1109,7 +1147,7 @@ class ProxyAgent:
 
     async def _handle_rename_command(self, session_id: str, arg: str) -> bool:
         if not arg:
-            current = self._store.get_title(session_id)
+            current = self._store.get_title(self._db_vsid(session_id))
             head = f"当前标题: {current}" if current else "当前会话尚未设置标题。"
             await self._notify(session_id, f"{head}\n\n用法: `/acpw:rename <新标题>`")
             return True
@@ -1134,8 +1172,13 @@ class ProxyAgent:
         except Exception as exc:
             ensure_err = str(exc)
 
-        title = self._store.get_title(session_id)
-        session_line = f"`{session_id}` ({title})" if title else f"`{session_id}`"
+        canonical = sess.canonical_vsid
+        title = self._store.get_title(canonical)
+        session_line = f"`{canonical}` ({title})" if title else f"`{canonical}`"
+        endpoints = self._store.session_endpoints(canonical)
+        if len(endpoints) > 1:
+            linked = ", ".join(f"`{ep.vsid}`" for ep in endpoints)
+            session_line += f" — 当前 ID `{session_id}`，共 {len(endpoints)} 个绑定: {linked}"
 
         backend_alive = self._backend is not None and self._backend.alive
         if ensure_err:
@@ -1157,7 +1200,7 @@ class ProxyAgent:
         if agg is not None and agg.current_value:
             model_text = agg.current_value
         else:
-            raw_choice = self._store.last_model(session_id, self._name)
+            raw_choice = self._store.last_model(canonical, self._name)
             model_text = join_model(self._name, raw_choice) if raw_choice else "未知"
 
         entries, current_mode = self._mode_entries(sess)
@@ -1169,8 +1212,8 @@ class ProxyAgent:
         if sess.yolo and not _has_native_yolo_session(sess):
             mode_text += " [ACPW 代理放通]"
 
-        turns = max(sess.turn, self._store.last_turn(session_id))
-        compacted = self._store.latest_completed(session_id) is not None
+        turns = max(sess.turn, self._store.last_turn(canonical))
+        compacted = self._store.latest_completed(canonical) is not None
         turns_text = f"{turns}（含历史压缩摘要）" if compacted else str(turns)
 
         lines = [
@@ -1184,6 +1227,192 @@ class ProxyAgent:
         await self._notify(session_id, "\n".join(lines))
         return True
 
+    def _format_sync_list(
+        self,
+        rows: list[tuple[str, str, str | None, str | None, int, float]],
+        *,
+        header: str,
+        show_cwd: bool,
+    ) -> str:
+        lines = [header, ""]
+        for idx, (vsid, row_cwd, title, backend, turns, updated_at) in enumerate(rows, start=1):
+            label = _preview_text(title or self._store.first_user_text(vsid) or "(无标题)", 48)
+            model = self._store.last_model(vsid, backend) if backend else None
+            model_tag = join_model(backend, model) if backend and model else (backend or "未知后端")
+            eps = self._store.session_endpoints(vsid)
+            id_tag = f"`{vsid}` (+{len(eps) - 1})" if len(eps) > 1 else f"`{vsid}`"
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(updated_at))
+            cwd_part = f" · `{row_cwd}`" if show_cwd else ""
+            lines.append(f"- `{idx}` {id_tag} — **{label}**（{turns} 轮 · `{model_tag}` · {stamp}{cwd_part}）")
+        lines.append("\n绑定用法: `/acpw:sync <会话ID | 序号>`；查看全部目录: `/acpw:sync all`")
+        return "\n".join(lines)
+
+    async def _handle_sync_command(self, session_id: str, arg: str) -> bool:
+        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
+        sess = self._get_session(session_id)
+
+        if not arg or arg.lower() == "all":
+            show_all = arg.lower() == "all"
+            rows = self._store.list_syncable_sessions(
+                exclude_canonical=sess.canonical_vsid,
+                cwd=None if show_all else sess.cwd,
+                limit=20,
+            )
+            fell_back = False
+            if not show_all and not rows:
+                rows = self._store.list_syncable_sessions(
+                    exclude_canonical=sess.canonical_vsid,
+                    cwd=None,
+                    limit=20,
+                )
+                fell_back = bool(rows)
+            if not rows:
+                await self._notify(session_id, "当前没有可同步的历史会话。")
+                return True
+            sess.last_sync_list = [r[0] for r in rows]
+            if show_all:
+                header = "可同步的历史会话（全部目录）："
+            elif fell_back:
+                header = f"当前目录 `{sess.cwd}` 暂无历史会话，以下为全部目录的最近会话："
+            else:
+                header = f"可同步的历史会话（当前目录 `{sess.cwd}`）："
+            await self._notify(session_id, self._format_sync_list(rows, header=header, show_cwd=show_all or fell_back))
+            return True
+
+        target_id: str | None = None
+        if arg.isdigit():
+            idx = int(arg)
+            pool = sess.last_sync_list
+            if not pool:
+                rows = self._store.list_syncable_sessions(
+                    exclude_canonical=sess.canonical_vsid, cwd=sess.cwd, limit=20
+                ) or self._store.list_syncable_sessions(exclude_canonical=sess.canonical_vsid, cwd=None, limit=20)
+                pool = [r[0] for r in rows]
+                sess.last_sync_list = pool
+            if 1 <= idx <= len(pool):
+                target_id = pool[idx - 1]
+            else:
+                if not pool:
+                    await self._notify(session_id, "当前没有可同步的历史会话。")
+                else:
+                    await self._notify(
+                        session_id, f"序号超出范围（可选 1..{len(pool)}）。发送 `/acpw:sync` 查看列表。"
+                    )
+                return True
+        else:
+            exact = self._store.find_vsid_ci(arg)
+            if exact is not None:
+                target_id = exact
+            else:
+                ql = arg.lower()
+                all_rows = self._store.list_syncable_sessions(
+                    exclude_canonical=sess.canonical_vsid, cwd=None, limit=50
+                )
+                matched = [
+                    r
+                    for r in all_rows
+                    if ql in r[0].lower()
+                    or ql in (r[2] or "").lower()
+                    or ql in (self._store.first_user_text(r[0]) or "").lower()
+                ]
+                if len(matched) == 1:
+                    target_id = matched[0][0]
+                elif len(matched) > 1:
+                    sess.last_sync_list = [r[0] for r in matched]
+                    await self._notify(
+                        session_id,
+                        self._format_sync_list(
+                            matched, header=f"匹配到多个会话（{arg}），请用 ID 或序号指定：", show_cwd=True
+                        ),
+                    )
+                    return True
+                else:
+                    if not is_token:
+                        return False
+                    await self._notify(
+                        session_id, f"未找到匹配的会话: `{arg}`\n\n发送 `/acpw:sync` 查看可同步会话列表。"
+                    )
+                    return True
+
+        assert target_id is not None
+        try:
+            canonical = self._store.bind_alias(
+                session_id,
+                target_id,
+                client_name=self._client_name,
+                backend=self._name,
+                pid=os.getpid(),
+            )
+        except ValueError as exc:
+            await self._notify(session_id, str(exc))
+            return True
+
+        sess.canonical_vsid = canonical
+        sess.turn = self._store.last_turn(canonical)
+        sess.assistant_buf.clear()
+        sess.pending_break = False
+        sess.yolo = False
+        await self._reset_remote_session(sess, delete_remote=False)
+        sess.needs_rebuild = True
+
+        prev_backend = self._name
+        switch_err: str | None = None
+        try:
+            await self._align_backend_for_restore(session_id, force=True)
+            await self._ensure_session(session_id)
+            self._touch(session_id)
+            await self._probe_missing(sess.cwd)
+        except Exception as exc:
+            switch_err = str(exc)
+            self._touch(session_id)
+
+        title = self._store.get_title(canonical)
+        if self._client is not None:
+            with contextlib.suppress(Exception):
+                await self._client.session_update(
+                    session_id,
+                    ConfigOptionUpdate(config_options=self._synth_options(session_id, sess.native_config_options)),
+                )
+            await self._notify_mode(session_id, self._synth_modes(sess).current_mode_id)
+            if title is not None:
+                with contextlib.suppress(Exception):
+                    await self._client.session_update(session_id, SessionInfoUpdate(title=title))
+            if self._name != prev_backend or (sess.bsid is not None and sess.bsid in self._pending_commands):
+                pending = self._pending_commands.pop(sess.bsid, None) if sess.bsid is not None else None
+                await self._push_commands(sess, pending)
+
+        agg = self._aggregate(session_id)
+        raw_choice = self._store.last_model(canonical, self._name)
+        model_text = (
+            agg.current_value
+            if agg is not None and agg.current_value
+            else (join_model(self._name, raw_choice) if raw_choice else self._name)
+        )
+        turns = self._store.last_turn(canonical)
+        title_part = f"（{title}）" if title else ""
+        via_part = f"经 `{target_id}` " if target_id != canonical else ""
+        lines = [
+            f"会话已同步：`{session_id}` → {via_part}`{canonical}`{title_part}",
+            "",
+            f"- **后端 / 模型**: `{model_text}`",
+            f"- **轮次**: {turns}",
+        ]
+        if switch_err:
+            lines.append(f"- **注意**: 后端自动对齐失败（将在下一条消息时重试）：{switch_err}")
+
+        recent = self._store.recent_messages(canonical, limit=5)
+        if recent:
+            lines.append(f"\n### 最近 {len(recent)} 条消息\n")
+            for idx, (role, text) in enumerate(recent, start=1):
+                who = "用户" if role == "user" else "助手"
+                snippet = _preview_text(text, 240)
+                lines.append(f"- `{idx}` **{who}**: {snippet}")
+        else:
+            lines.append("\n（该会话暂无历史消息）")
+
+        await self._notify(session_id, "\n".join(lines))
+        return True
+
     async def _prepare_retry(
         self, session_id: str, arg: str
     ) -> list[Any] | Literal["handled", "passthrough"]:
@@ -1193,8 +1422,9 @@ class ProxyAgent:
             await self._notify(session_id, "用法: `/acpw:retry`（无需参数，回退上一轮并重发最后一条用户消息）")
             return "handled"
         sess = self._get_session(session_id)
+        canonical = sess.canonical_vsid
         try:
-            rolled = self._store.rollback_last_user_turn(session_id)
+            rolled = self._store.rollback_last_user_turn(canonical)
         except ValueError as exc:
             await self._notify(session_id, str(exc))
             return "handled"
@@ -1202,7 +1432,7 @@ class ProxyAgent:
             await self._notify(session_id, "当前会话还没有可重试的用户消息。")
             return "handled"
         retry_text, _rolled_turn = rolled
-        sess.turn = self._store.last_turn(session_id)
+        sess.turn = self._store.last_turn(canonical)
         sess.assistant_buf.clear()
         sess.pending_break = False
         await self._reset_remote_session(sess, delete_remote=False)
@@ -1255,8 +1485,8 @@ class ProxyAgent:
                 except Exception as exc:
                     log(f"leave plan mode before yolo on {sess.vsid} failed: {exc!r}")
         sess.yolo = True
-        self._store.set_mode(sess.vsid, YOLO_MODE_ID)
-        log(f"mode {sess.vsid}: {YOLO_MODE_ID} (proxy yolo)")
+        self._store.set_mode(sess.canonical_vsid, YOLO_MODE_ID)
+        log(f"mode {sess.canonical_vsid}: {YOLO_MODE_ID} (proxy yolo)")
         await self._notify_mode(sess.vsid, YOLO_MODE_ID)
         await self._notify_mode_config(sess)
 
@@ -1279,7 +1509,7 @@ class ProxyAgent:
         self, sess: _Session, backend: BackendProcess, bsid: str, *, push_update: bool
     ) -> None:
         """重建或跨后端切换后对齐模式与 YOLO 状态（持 _backend_lock 期间调用，不走 _call）。"""
-        desired = YOLO_MODE_ID if sess.yolo else self._store.get_mode(sess.vsid)
+        desired = YOLO_MODE_ID if sess.yolo else self._store.get_mode(sess.canonical_vsid)
         with self._suppress(bsid):
             if desired == YOLO_MODE_ID:
                 native_yolo = _find_native_yolo_id(sess)
@@ -1410,14 +1640,30 @@ class ProxyAgent:
         if self._backend is not None:
             self._backend.touch()
 
+    def _db_vsid(self, client_vsid: str) -> str:
+        sess = self._sessions.get(client_vsid)
+        if sess is not None:
+            return sess.canonical_vsid
+        return self._store.resolve_vsid(client_vsid)
+
+    def _touch(self, client_vsid: str, *, backend: str | None = None) -> None:
+        self._store.touch(
+            self._db_vsid(client_vsid),
+            backend or self._name,
+            os.getpid(),
+            client_vsid=client_vsid,
+            client_name=self._client_name,
+        )
+
     def _get_session(self, vsid: str, *, cwd: str | None = None) -> _Session:
         sess = self._sessions.get(vsid)
         if sess is not None:
             if cwd:
                 sess.cwd = cwd
             return sess
-        resolved_cwd = cwd or self._store.get_cwd(vsid) or "."
-        sess = _Session(vsid=vsid, cwd=resolved_cwd, turn=self._store.last_turn(vsid))
+        canonical = self._store.resolve_vsid(vsid)
+        resolved_cwd = cwd or self._store.get_cwd(canonical) or "."
+        sess = _Session(vsid=vsid, canonical_vsid=canonical, cwd=resolved_cwd, turn=self._store.last_turn(canonical))
         self._sessions[vsid] = sess
         return sess
 
@@ -1428,7 +1674,7 @@ class ProxyAgent:
         text = "".join(sess.assistant_buf)
         sess.assistant_buf.clear()
         if text:
-            self._store.add_message(sess.vsid, sess.turn, "assistant", text)
+            self._store.add_message(sess.canonical_vsid, sess.turn, "assistant", text)
 
     def _require_backend(self) -> BackendProcess:
         assert self._backend is not None, "backend not spawned"
@@ -1525,11 +1771,12 @@ class ProxyAgent:
             await self._bridges.close(name)
             return await attempt(extra, False)
 
-    async def _align_backend_for_restore(self, vsid: str) -> None:
+    async def _align_backend_for_restore(self, vsid: str, *, force: bool = False) -> None:
         """恢复已有会话时优先切回该会话上次使用的后端，避免被全局 last_backend 串台。"""
-        if self._explicit_backend:
+        if self._explicit_backend and not force:
             return
-        saved = self._store.session_backend(vsid)
+        canonical = self._db_vsid(vsid)
+        saved = self._store.session_backend(canonical)
         if not saved or saved == self._name or saved not in self._backends:
             return
         async with self._backend_lock:
@@ -1539,10 +1786,10 @@ class ProxyAgent:
             if self._name == saved:
                 return
             if any(s.busy for s in self._sessions.values()):
-                log(f"restore {vsid}: keep backend {self._name} (another session is busy)")
+                log(f"restore {canonical}: keep backend {self._name} (another session is busy)")
                 return
             prev_name, prev_cmd = self._name, self._cmd
-            log(f"restore {vsid}: switching backend {prev_name} -> {saved}")
+            log(f"restore {canonical}: switching backend {prev_name} -> {saved}")
             self._name = saved
             self._cmd = self._backends[saved].cmd
             try:
@@ -1555,6 +1802,7 @@ class ProxyAgent:
         sess = self._get_session(vsid)
         if self._backend is not None and self._backend.alive and sess.bsid is not None and not sess.needs_rebuild:
             return
+        canonical = sess.canonical_vsid
         async with self._backend_lock:
             if self._backend is None or not self._backend.alive:
                 await self._spawn_backend_locked()
@@ -1568,10 +1816,11 @@ class ProxyAgent:
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
             with self._suppress(created.session_id):
-                await self._apply_choice(vsid, created.session_id)
-                self._record_default_model(vsid, self._name, created.config_options)
+                await self._apply_choice(canonical, created.session_id, sess=sess)
+                self._record_default_model(canonical, self._name, created.config_options)
                 await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
-                await self._inject_handoff(vsid, created.session_id)
+                await self._inject_handoff(canonical, created.session_id, sess=sess)
+            sess.turn = max(sess.turn, self._store.last_turn(canonical))
             if sess.commands_sent and created.session_id in self._pending_commands:
                 await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))
 
@@ -1581,24 +1830,31 @@ class ProxyAgent:
         sess.bsid = bsid
         self._b2v[bsid] = sess.vsid
 
-    async def _inject_handoff(self, vsid: str, bsid: str, backend: BackendProcess | None = None) -> None:
-        material = self._handoff_material(vsid)
+    async def _inject_handoff(
+        self,
+        canonical_vsid: str,
+        bsid: str,
+        backend: BackendProcess | None = None,
+        *,
+        sess: _Session | None = None,
+    ) -> None:
+        material = self._handoff_material(canonical_vsid)
         if material is None:
             return
-        sess = self._sessions.get(vsid)
-        pending_sp = sess.pending_system_prompt if sess is not None else None
+        session_obj = sess if sess is not None else self._sessions.get(canonical_vsid)
+        pending_sp = session_obj.pending_system_prompt if session_obj is not None else None
         body = HANDOFF_HEADER
         if pending_sp:
             body += f"【系统指令】\n{pending_sp}\n\n"
         body += material
-        compacted = self._store.latest_completed(vsid) is not None
-        log(f"inject handoff for {vsid} ({'summary+tail' if compacted else 'full history'} -> {bsid})")
+        compacted = self._store.latest_completed(canonical_vsid) is not None
+        log(f"inject handoff for {canonical_vsid} ({'summary+tail' if compacted else 'full history'} -> {bsid})")
         target = backend if backend is not None else self._require_backend()
         with self._suppress(bsid):
             try:
                 await self._prompt_with_watchdog(target, bsid, [TextContentBlock(text=body)], {}, locked=True)
-                if sess is not None and pending_sp:
-                    sess.pending_system_prompt = None
+                if session_obj is not None and pending_sp:
+                    session_obj.pending_system_prompt = None
             except BackendGone:
                 raise
             except Exception as exc:  # 注入失败不影响主流程，交接降级为空
@@ -1693,7 +1949,7 @@ class ProxyAgent:
         if not options:
             return None
         current = None
-        chosen = self._store.model_choice(vsid, self._name)
+        chosen = self._store.model_choice(self._db_vsid(vsid), self._name)
         if chosen:
             current = join_model(self._name, chosen)
         if current not in valid:
@@ -1753,25 +2009,27 @@ class ProxyAgent:
             out.insert(0, model)
         return out
 
-    async def _apply_choice(self, vsid: str, bsid: str) -> None:
-        choice = self._store.model_choice(vsid, self._name)
+    async def _apply_choice(self, canonical_vsid: str, bsid: str, *, sess: _Session | None = None) -> None:
+        choice = self._store.model_choice(canonical_vsid, self._name)
         if not choice:
             return
         backend = self._require_backend()
         with self._suppress(bsid):
             try:
-                await asyncio.wait_for(
+                resp = await asyncio.wait_for(
                     backend.client.set_config_option(
                         config_id=self._model_id(self._name), session_id=bsid, value=choice
                     ),
                     timeout=self._request_timeout,
                 )
+                if sess is not None and getattr(resp, "config_options", None) is not None:
+                    sess.native_config_options = list(resp.config_options)
             except TimeoutError as exc:
-                log(f"apply model choice timed out for {vsid}; stopping backend")
+                log(f"apply model choice timed out for {canonical_vsid}; stopping backend")
                 await self._stop_backend_locked()
                 raise BackendGone(f"set_config_option timeout {self._request_timeout:.0f}s") from exc
             except Exception as exc:  # 模型不可用时退回后端默认，不阻塞重建
-                log(f"apply model choice failed for {vsid}: {exc!r}")
+                log(f"apply model choice failed for {canonical_vsid}: {exc!r}")
 
     async def _switch(self, vsid: str, target_name: str, raw_model: str) -> list[Any]:
         async with self._backend_lock:
@@ -1779,7 +2037,8 @@ class ProxyAgent:
                 raise RequestError(-32000, "有会话尚未结束，turn 边界后再切换后端")
             target = self._backends[target_name]
             sess = self._get_session(vsid)
-            log(f"switch {vsid}: {self._name} -> {target_name} (model {raw_model})")
+            canonical = sess.canonical_vsid
+            log(f"switch {canonical}: {self._name} -> {target_name} (model {raw_model})")
             new = BackendProcess(target.cmd, self)
             new.env = build_backend_env(target)
             temp_bsid: str | None = None
@@ -1797,7 +2056,7 @@ class ProxyAgent:
                         timeout=self._request_timeout,
                     )
                     native = list(resp.config_options or [])
-                    await self._inject_handoff(vsid, temp_bsid, backend=new)
+                    await self._inject_handoff(canonical, temp_bsid, backend=new, sess=sess)
             except Exception as exc:
                 if temp_bsid is not None:
                     self._b2v.pop(temp_bsid, None)
@@ -1820,22 +2079,22 @@ class ProxyAgent:
                 sess.native_modes = created.modes
                 sess.native_config_options = list(native)
                 sess.needs_rebuild = False
-                self._store.set_model_choice(vsid, target_name, raw_model)
+                self._store.set_model_choice(canonical, target_name, raw_model)
                 self._store.set_setting("last_backend", target_name)
-                self._store.touch(vsid, target_name, os.getpid())
+                self._touch(vsid, backend=target_name)
                 self._seed_catalog(target_name, native)
                 await self._reconcile_mode_after_create(sess, new, created.session_id, push_update=True)
             await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))
             return native
 
     async def _close_turn(self, sess: _Session, turn: int, reason: str) -> None:
-        log(f"backend died during turn {turn} of {sess.vsid}: {reason}")
+        log(f"backend died during turn {turn} of {sess.canonical_vsid}: {reason}")
         self._cancel_perm_tasks(sess)
         sess.needs_rebuild = True
         if sess.bsid is not None:
             self._b2v.pop(sess.bsid, None)
             sess.bsid = None
-        self._store.record_turn(sess.vsid, turn, "cancelled")
+        self._store.record_turn(sess.canonical_vsid, turn, "cancelled")
         await self._notify(sess.vsid, _format_interrupt_notice(reason))
 
     async def _notify(self, vsid: str, text: str) -> None:
@@ -1900,6 +2159,21 @@ class ProxyAgent:
 
 def _iso_utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
+
+
+def _extract_client_name(client_info: Any) -> str:
+    if client_info is None:
+        return ""
+    if isinstance(client_info, dict):
+        raw = client_info.get("name") or client_info.get("title") or ""
+    else:
+        raw = getattr(client_info, "name", None) or getattr(client_info, "title", None) or ""
+    return str(raw).strip()
+
+
+def _preview_text(text: str, limit: int = 120) -> str:
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 def _mode_config_option(sess: _Session | None) -> Any | None:

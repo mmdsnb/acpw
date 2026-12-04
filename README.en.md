@@ -63,12 +63,14 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 | `/acpw:mode [index\|mode\|yolo]` | List or switch modes (`/acpw:mode yolo` enables auto-approve) |
 | `/acpw:rename <new title>` | Rename the current session and sync the title to the client |
 | `/acpw:retry` | Roll back the last turn in context and resend the last user message |
+| `/acpw:sync [all\|id\|index]` | List sessions or bind the current session to an existing one across clients (e.g. Toad ⇄ Zed) |
 
 ## CLI
 
 ```bash
-acpw status                  # List sessions (backend, last-used model, state, title)
+acpw status                  # List sessions (highlights the most recently active ID when linked)
 acpw status -a               # Also show each session's working directory (cwd)
+acpw status acpw-24          # Inspect one session and its linked ID tree (canonical or alias)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend
 acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)

@@ -28,7 +28,7 @@ from acpw.config import (
 )
 from acpw.log import log
 from acpw.proxy import ProxyAgent
-from acpw.store import Store, default_home
+from acpw.store import SessionEndpoint, Store, default_home
 
 MAIN_EXAMPLES = """\
 examples:
@@ -144,7 +144,13 @@ def main(argv: list[str] | None = None) -> int:
     brm = bsub.add_parser("remove", help="remove a backend")
     brm.add_argument("name")
 
-    status = sub.add_parser("status", help="show active sessions")
+    status = sub.add_parser("status", help="show active sessions or inspect one session")
+    status.add_argument(
+        "session_id",
+        nargs="?",
+        default=None,
+        help="optional session ID (canonical or alias) to inspect its linked ID tree",
+    )
     status.add_argument("-a", "--all", action="store_true", help="include working directory (cwd)")
     status.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
@@ -206,7 +212,7 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args)
     if args.command == "clean":
         return _clean(args)
-    return _status(args.home, show_all=args.all)
+    return _status(args.home, show_all=args.all, session_id=args.session_id)
 
 
 def _db_path(home: str | None) -> Path:
@@ -529,36 +535,192 @@ def _backend(args: argparse.Namespace) -> int:
     return 0
 
 
-def _status(home: str | None, *, show_all: bool = False) -> int:
+def _use_color() -> bool:
+    if os.environ.get("NO_COLOR") is not None:
+        return False
+    if os.environ.get("FORCE_COLOR") or os.environ.get("CLICOLOR_FORCE"):
+        return True
+    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+
+
+def _ansi(text: str, code: str, color: bool) -> str:
+    return f"\x1b[{code}m{text}\x1b[0m" if color else text
+
+
+def _pad(colored: str, plain_len: int, width: int) -> str:
+    return colored + (" " * max(0, width - plain_len))
+
+
+def _format_session_ids_cell(
+    canonical: str, endpoints: list[SessionEndpoint], *, color: bool, max_shown: int = 3
+) -> tuple[str, int]:
+    """格式化 status 列表中的 session 列：最后活跃 ID 放首位并以特别颜色高亮。"""
+    ids = [ep.vsid for ep in endpoints] if endpoints else [canonical]
+    if len(ids) == 1:
+        only = ids[0]
+        return only, len(only)
+    shown = ids[:max_shown]
+    extra = len(ids) - len(shown)
+    head = shown[0]
+    tail_parts = shown[1:]
+    if extra > 0:
+        tail_parts.append(f"+{extra}")
+    tail = ", " + ", ".join(tail_parts)
+    plain_len = len(head) + len(tail)
+    colored = _ansi(head, "1;36", color) + _ansi(tail, "2", color)
+    return colored, plain_len
+
+
+def _status_detail(store: Store, raw_id: str, *, color: bool) -> int:
+    matched = store.find_vsid_ci(raw_id)
+    if matched is None:
+        sys.stderr.write(f"session not found: {raw_id}\n")
+        return 1
+    canonical = store.resolve_vsid(matched)
+    endpoints = store.session_endpoints(canonical)
+    active_vsid = endpoints[0].vsid if endpoints else canonical
+    backend = store.session_backend(canonical) or "-"
+    model = (store.last_model(canonical, backend) if backend != "-" else None) or "-"
+    mode = store.get_mode(canonical) or "default"
+    title = store.get_title(canonical)
+    cwd = store.get_cwd(canonical) or "-"
+    turns = store.last_turn(canonical)
+    msg_count = store.message_count(canonical)
+    compacted = store.latest_completed(canonical) is not None
+
+    header_title = f"  ({title})" if title else ""
+    via_note = f"  [via alias {matched}]" if matched != canonical else ""
+    print(f"{_ansi(f'Session {canonical}', '1', color)}{header_title}{_ansi(via_note, '33', color)}")
+    print(f"  backend : {backend}")
+    print(f"  model   : {model}")
+    print(f"  mode    : {mode}")
+    turns_extra = f"{turns} ({msg_count} messages, compacted)" if compacted else f"{turns} ({msg_count} messages)"
+    print(f"  turns   : {turns_extra}")
+    print(f"  cwd     : {cwd}")
+    if not title:
+        first = store.first_user_text(canonical)
+        if first:
+            print(f"  preview : {_preview(first, 64)}")
+
+    print()
+    count = len(endpoints)
+    if count > 1:
+        print(f"Session IDs ({count} linked, {_ansi('*', '1;36', color)} = last active):")
+    else:
+        print(f"Session IDs (1, {_ansi('*', '1;36', color)} = last active):")
+
+    ep_by_id = {ep.vsid: ep for ep in endpoints}
+    root = ep_by_id.get(canonical) or (endpoints[0] if endpoints else None)
+    if root is None:
+        return 0
+    children: dict[str, list[SessionEndpoint]] = {}
+    for ep in endpoints:
+        if ep.vsid == root.vsid:
+            continue
+        parent = ep.parent_vsid if ep.parent_vsid in ep_by_id else root.vsid
+        children.setdefault(parent, []).append(ep)
+    for group in children.values():
+        group.sort(key=lambda e: (e.created_at, e.vsid))
+
+    # 展开树节点以便对齐各列
+    tree_rows: list[tuple[str, str, SessionEndpoint]] = []
+
+    def walk(node: SessionEndpoint, line_prefix: str, connector: str, child_base: str) -> None:
+        tree_rows.append((line_prefix, connector, node))
+        kids = children.get(node.vsid, [])
+        for i, child in enumerate(kids):
+            is_last = i == len(kids) - 1
+            child_conn = "└─" if is_last else "├─"
+            next_base = child_base + ("  " if is_last else "│ ")
+            walk(child, child_base, child_conn, next_base)
+
+    walk(root, "  ", "", "  ")
+
+    rendered: list[tuple[str, int, str, str, str, str, str]] = []
+    for prefix, connector, ep in tree_rows:
+        is_active = ep.vsid == active_vsid
+        is_root = ep.vsid == canonical
+        bullet = _ansi("●", "1;36" if is_active else ("33" if is_root else "2"), color)
+        id_plain = ep.vsid
+        id_col = _ansi(id_plain, "1;36", color) if is_active else id_plain
+
+        badges_plain: list[str] = []
+        badges_col: list[str] = []
+        if is_active:
+            badges_plain.append("*")
+            badges_col.append(_ansi("*", "1;36", color))
+        if is_root:
+            badges_plain.append("[root]")
+            badges_col.append(_ansi("[root]", "33", color))
+
+        badge_plain_str = (" " + " ".join(badges_plain)) if badges_plain else ""
+        badge_col_str = (" " + " ".join(badges_col)) if badges_col else ""
+
+        branch_plain = f"{prefix}{connector}● {id_plain}{badge_plain_str}"
+        branch_col = f"{_ansi(prefix + connector, '2', color)}{bullet} {id_col}{badge_col_str}"
+
+        client = ep.client_name or "-"
+        alive = ep.pid > 0 and _alive(ep.pid)
+        state = "alive" if alive else "exited"
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ep.ts))
+        pid_text = f"pid {ep.pid}" if ep.pid > 0 else "pid -"
+        tail_badge = _ansi("(active)", "36", color) if is_active and count > 1 else ""
+        rendered.append((branch_col, len(branch_plain), client, state, stamp, pid_text, tail_badge))
+
+    w_branch = max(r[1] for r in rendered)
+    w_client = max(len(r[2]) for r in rendered)
+    w_pid = max(len(r[5]) for r in rendered)
+    for branch_col, branch_len, client, state, stamp, pid_text, tail_badge in rendered:
+        state_col = _ansi(f"{state:<6}", "32" if state == "alive" else "2", color)
+        client_col = _ansi(f"{client:<{w_client}}", "0" if client != "-" else "2", color)
+        pid_col = _ansi(f"{pid_text:<{w_pid}}", "2", color)
+        suffix = f"  {tail_badge}" if tail_badge else ""
+        print(f"{_pad(branch_col, branch_len, w_branch)}  {client_col}  {state_col}  {stamp:<19}  {pid_col}{suffix}")
+
+    if count == 1:
+        hint = f"Tip: run `/acpw:sync {canonical}` in another ACP client (e.g. Zed/Toad) to share this session."
+        print(f"\n  {_ansi(hint, '2', color)}")
+    return 0
+
+
+def _status(home: str | None, *, show_all: bool = False, session_id: str | None = None) -> int:
     db = _db_path(home)
+    color = _use_color()
     with Store(db) as store:
+        if session_id is not None:
+            return _status_detail(store, session_id, color=color)
         rows = store.activity()
         if not rows:
             print(f"no active sessions in {db}")
             print("sessions appear here once a client connects through `acpw acp`")
             return 0
-        items: list[tuple[str, str, str, str, str, str, str]] = []
+        items: list[tuple[str, int, str, str, str, str, str, str]] = []
         for vsid, backend, pid, ts, title in rows:
+            endpoints = store.session_endpoints(vsid)
+            sess_col, sess_len = _format_session_ids_cell(vsid, endpoints, color=color)
             model = store.last_model(vsid, backend) or "-"
-            state = "alive" if _alive(pid) else "exited"
-            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            is_alive = any(_alive(ep.pid) for ep in endpoints if ep.pid > 0) or _alive(pid)
+            state = "alive" if is_alive else "exited"
+            latest_ts = max([ts, *(ep.ts for ep in endpoints)])
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(latest_ts))
             cwd = (store.get_cwd(vsid) or "-") if show_all else ""
             label = _preview(title or store.first_user_text(vsid) or "-")
-            items.append((vsid, backend, model, state, stamp, cwd, label))
-        w_sess = max(len("session"), *(len(r[0]) for r in items))
-        w_back = max(len("backend"), *(len(r[1]) for r in items))
-        w_model = max(len("model"), *(len(r[2]) for r in items))
-        w_cwd = max(len("cwd"), *(len(r[5]) for r in items)) if show_all else 0
+            items.append((sess_col, sess_len, backend, model, state, stamp, cwd, label))
+        w_sess = max(len("session"), *(r[1] for r in items))
+        w_back = max(len("backend"), *(len(r[2]) for r in items))
+        w_model = max(len("model"), *(len(r[3]) for r in items))
+        w_cwd = max(len("cwd"), *(len(r[6]) for r in items)) if show_all else 0
         cwd_hdr = f"  {'cwd':<{w_cwd}}" if show_all else ""
         print(
             f"{'session':<{w_sess}}  {'backend':<{w_back}}  {'model':<{w_model}}  "
             f"{'state':<6}  {'last seen':<19}{cwd_hdr}  title"
         )
-        for vsid, backend, model, state, stamp, cwd, label in items:
+        for sess_col, sess_len, backend, model, state, stamp, cwd, label in items:
             cwd_col = f"  {cwd:<{w_cwd}}" if show_all else ""
+            state_col = _ansi(f"{state:<6}", "32" if state == "alive" else "2", color)
             print(
-                f"{vsid:<{w_sess}}  {backend:<{w_back}}  {model:<{w_model}}  "
-                f"{state:<6}  {stamp:<19}{cwd_col}  {label}"
+                f"{_pad(sess_col, sess_len, w_sess)}  {backend:<{w_back}}  {model:<{w_model}}  "
+                f"{state_col}  {stamp:<19}{cwd_col}  {label}"
             )
     return 0
 
@@ -573,7 +735,14 @@ def _clean(args: argparse.Namespace) -> int:
         raise SystemExit("--days must be >= 0")
     with Store(_db_path(args.home)) as store:
         cutoff = time.time() - args.days * 86400
-        gone = [vsid for vsid, _backend, pid, ts, _title in store.activity() if ts < cutoff and not _alive(pid)]
+        gone: list[str] = []
+        for vsid, _backend, pid, ts, _title in store.activity():
+            endpoints = store.session_endpoints(vsid)
+            alias_ts = [ep.ts for ep in endpoints if ep.vsid != vsid]
+            latest_ts = max([ts, *alias_ts])
+            is_alive = any(_alive(ep.pid) for ep in endpoints if ep.pid > 0) or _alive(pid)
+            if latest_ts < cutoff and not is_alive:
+                gone.append(vsid)
         if gone:
             store.purge(gone)
             note = "" if store.vacuum() else " (vacuum skipped: database busy)"

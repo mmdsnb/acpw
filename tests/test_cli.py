@@ -360,3 +360,75 @@ def test_check_passes_proxy_and_env_to_subprocess(
     assert seen_np["HTTPS_PROXY"] is None
     assert seen_np["HTTP_PROXY"] is None
     assert seen_np["CUSTOM_VAR"] == "override"
+
+
+def test_status_multi_id_and_branch_detail_view(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """acpw status 展示多 ID（最后活跃放首位+高亮），acpw status <id> 渲染分支树关系，clean 尊重关联活跃端。"""
+    home = tmp_path / "data"
+    db = home / "acpw.db"
+    now = time.time()
+    dead_pid = 99999999
+
+    with Store(db) as store:
+        root = store.claim_vsid("/repo/app")
+        store.set_title(root, "跨端续聊")
+        store.add_message(root, 1, "user", "你好")
+        store.add_message(root, 1, "assistant", "在的")
+        store.set_model_choice(root, "agy", "gemini-4-neon")
+        store.set_mode(root, "bypassPermissions")
+        store.touch(root, "agy", dead_pid, client_vsid=root, client_name="toad")
+
+        # 第一个别名（Zed），绑定到 root，当前进程存活且最近活跃
+        alias1 = store.claim_vsid("/repo/app")
+        store.touch(alias1, "opencode", os.getpid(), client_vsid=alias1, client_name="zed")
+        assert store.bind_alias(alias1, root, client_name="zed", backend="agy", pid=os.getpid()) == root
+        # 第二个别名，链式绑定到 alias1（已退出且时间更早于 alias1）
+        alias2 = store.claim_vsid("/repo/app")
+        assert store.bind_alias(alias2, alias1, client_name="toad", backend="agy", pid=dead_pid) == root
+        # 让 alias1 成为最后活跃 ID
+        store._db.execute("UPDATE endpoint_activity SET ts = ? WHERE client_vsid = ?", (now - 100, root))
+        store._db.execute("UPDATE endpoint_activity SET ts = ? WHERE client_vsid = ?", (now - 50, alias2))
+        store._db.execute("UPDATE endpoint_activity SET ts = ? WHERE client_vsid = ?", (now, alias1))
+        store._db.execute("UPDATE activity SET ts = ?, pid = ? WHERE vsid = ?", (now, os.getpid(), root))
+        store._db.commit()
+
+    # 1) 总览列表（无颜色模式）：最后活跃 ID (alias1) 排首位，合并为一行，且因 alias1 存活状态为 alive
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    assert cli.main(["status", "--home", str(home)]) == 0
+    out_plain = capsys.readouterr().out
+    lines = [line for line in out_plain.splitlines() if line.strip()]
+    assert len(lines) == 2  # header + 1 条规范会话（无重复行）
+    row = lines[1]
+    assert row.startswith(f"{alias1}, {alias2}, {root}")
+    assert "agy" in row and "gemini-4-neon" in row and "alive" in row and "跨端续聊" in row
+    assert "\x1b[" not in out_plain
+
+    # 2) 总览列表（开启颜色）：最后活跃 ID (alias1) 带高亮 ANSI 颜色
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert cli.main(["status", "--home", str(home)]) == 0
+    out_color = capsys.readouterr().out
+    assert f"\x1b[1;36m{alias1}\x1b[0m" in out_color
+
+    # 3) 单会话详情（分别按 root 与按 alias1 查询）：树状分支结构清晰呈现
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+    assert cli.main(["status", "--home", str(home), alias1]) == 0
+    detail = capsys.readouterr().out
+    assert f"Session {root}  (跨端续聊)  [via alias {alias1}]" in detail
+    assert "Session IDs (3 linked, * = last active):" in detail
+    assert f"  ● {root} [root]" in detail
+    assert f"  └─● {alias1} *" in detail
+    assert f"    └─● {alias2}" in detail
+    assert "zed" in detail and "toad" in detail and "(active)" in detail
+
+    # 4) 未知会话 ID 返回 1
+    assert cli.main(["status", "--home", str(home), "acpw-9999"]) == 1
+    assert "session not found" in capsys.readouterr().err
+
+    # 5) clean 不清理仍有关联活跃端的规范会话
+    assert cli.main(["clean", "--home", str(home), "--days", "0"]) == 0
+    assert "nothing to clean" in capsys.readouterr().out

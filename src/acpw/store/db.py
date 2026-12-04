@@ -4,8 +4,23 @@ import json
 import os
 import sqlite3
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+@dataclass(frozen=True)
+class SessionEndpoint:
+    """规范会话关联的单个客户端会话 ID（本体或别名）及其最近活动状态。"""
+
+    vsid: str
+    canonical_vsid: str
+    parent_vsid: str | None  # None 表示本体（root），否则表示同步绑定时的目标 ID
+    client_name: str
+    backend: str
+    pid: int
+    ts: float
+    created_at: float
 
 
 def default_home() -> Path:
@@ -72,6 +87,20 @@ class Store:
                 value TEXT NOT NULL,
                 PRIMARY KEY (vsid, backend)
             );
+            CREATE TABLE IF NOT EXISTS session_aliases(
+                alias_vsid TEXT PRIMARY KEY,
+                canonical_vsid TEXT NOT NULL,
+                parent_vsid TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS endpoint_activity(
+                client_vsid TEXT PRIMARY KEY,
+                canonical_vsid TEXT NOT NULL,
+                client_name TEXT NOT NULL DEFAULT '',
+                backend TEXT NOT NULL,
+                pid INTEGER NOT NULL,
+                ts REAL NOT NULL
+            );
             """
         )
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
@@ -87,31 +116,310 @@ class Store:
     def __exit__(self, *_exc: object) -> None:
         self.close()
 
+    def resolve_vsid(self, vsid: str) -> str:
+        """将客户端会话 ID（可能是别名）解析为 DB 中的规范会话 ID。"""
+        cur = vsid
+        seen: set[str] = set()
+        while cur not in seen:
+            seen.add(cur)
+            row = self._db.execute("SELECT canonical_vsid FROM session_aliases WHERE alias_vsid = ?", (cur,)).fetchone()
+            if row is None:
+                return cur
+            cur = str(row[0])
+        return cur
+
+    def is_alias(self, vsid: str) -> bool:
+        row = self._db.execute("SELECT 1 FROM session_aliases WHERE alias_vsid = ?", (vsid,)).fetchone()
+        return row is not None
+
+    def session_exists(self, vsid: str) -> bool:
+        canonical = self.resolve_vsid(vsid)
+        row = self._db.execute("SELECT 1 FROM sessions WHERE vsid = ?", (canonical,)).fetchone()
+        return row is not None
+
+    def find_vsid_ci(self, raw: str) -> str | None:
+        """不区分大小写查找已存在的规范 ID 或别名 ID，返回原始精确字符串。"""
+        row = self._db.execute("SELECT vsid FROM sessions WHERE lower(vsid) = lower(?) LIMIT 1", (raw,)).fetchone()
+        if row is not None:
+            return str(row[0])
+        row = self._db.execute(
+            "SELECT alias_vsid FROM session_aliases WHERE lower(alias_vsid) = lower(?) LIMIT 1", (raw,)
+        ).fetchone()
+        return str(row[0]) if row is not None else None
+
     def add_session(self, vsid: str, cwd: str) -> None:
+        canonical = self.resolve_vsid(vsid)
         self._db.execute(
-            "INSERT OR IGNORE INTO sessions(vsid, cwd, created_at) VALUES(?,?,?)", (vsid, cwd, time.time())
+            "INSERT OR IGNORE INTO sessions(vsid, cwd, created_at) VALUES(?,?,?)", (canonical, cwd, time.time())
         )
         self._db.commit()
 
     def get_cwd(self, vsid: str) -> str | None:
-        row = self._db.execute("SELECT cwd FROM sessions WHERE vsid = ?", (vsid,)).fetchone()
+        canonical = self.resolve_vsid(vsid)
+        row = self._db.execute("SELECT cwd FROM sessions WHERE vsid = ?", (canonical,)).fetchone()
         return str(row[0]) if row else None
 
     def claim_vsid(self, cwd: str) -> str:
-        """分配全局唯一的虚拟会话 id（多连接/多进程共用同一 DB 也不冲突）。"""
+        """分配全局唯一的虚拟会话 id（多连接/多进程共用同一 DB 且含别名映射也不冲突）。"""
         row = self._db.execute(
-            "SELECT MAX(CAST(substr(vsid, 6) AS INTEGER)) FROM sessions WHERE vsid LIKE 'acpw-%'"
+            """
+            SELECT MAX(num) FROM (
+                SELECT CAST(substr(vsid, 6) AS INTEGER) AS num
+                FROM sessions WHERE vsid LIKE 'acpw-%'
+                UNION ALL
+                SELECT CAST(substr(alias_vsid, 6) AS INTEGER) AS num
+                FROM session_aliases WHERE alias_vsid LIKE 'acpw-%'
+                UNION ALL
+                SELECT CAST(substr(client_vsid, 6) AS INTEGER) AS num
+                FROM endpoint_activity WHERE client_vsid LIKE 'acpw-%'
+            )
+            """
         ).fetchone()
-        n = (row[0] or 0) + 1
+        seq_raw = self.get_setting("last_vsid_seq")
+        seq = int(seq_raw) if seq_raw and seq_raw.isdigit() else 0
+        n = max(int(row[0] or 0), seq) + 1
         while True:
             vsid = f"acpw-{n}"
+            if self.is_alias(vsid):
+                n += 1
+                continue
             cur = self._db.execute(
                 "INSERT OR IGNORE INTO sessions(vsid, cwd, created_at) VALUES(?,?,?)", (vsid, cwd, time.time())
             )
-            self._db.commit()
             if cur.rowcount:
+                self._db.execute("INSERT OR REPLACE INTO settings(k, v) VALUES('last_vsid_seq', ?)", (str(n),))
+                self._db.commit()
                 return vsid
+            self._db.commit()
             n += 1
+
+    def bind_alias(
+        self,
+        alias_vsid: str,
+        target_vsid: str,
+        *,
+        client_name: str = "",
+        backend: str = "",
+        pid: int = 0,
+    ) -> str:
+        """将 alias_vsid 绑定为 target_vsid 所属规范会话的别名，返回规范会话 ID。"""
+        canonical = self.resolve_vsid(target_vsid)
+        exists = self._db.execute("SELECT 1 FROM sessions WHERE vsid = ?", (canonical,)).fetchone()
+        if exists is None:
+            raise ValueError(f"未找到会话 `{target_vsid}`。")
+        current_canonical = self.resolve_vsid(alias_vsid)
+        if alias_vsid == canonical or current_canonical == canonical:
+            raise ValueError(f"当前会话已绑定在 `{canonical}`，无需重复同步。")
+
+        old_alias = self._db.execute(
+            "SELECT canonical_vsid, parent_vsid FROM session_aliases WHERE alias_vsid = ?", (alias_vsid,)
+        ).fetchone()
+        if old_alias is None:
+            has_msg = self._db.execute(
+                "SELECT 1 FROM messages WHERE vsid = ? AND role IN ('user', 'assistant') LIMIT 1", (alias_vsid,)
+            ).fetchone()
+            has_turn = self._db.execute("SELECT 1 FROM turns WHERE vsid = ? LIMIT 1", (alias_vsid,)).fetchone()
+            has_children = self._db.execute(
+                "SELECT 1 FROM session_aliases WHERE canonical_vsid = ? LIMIT 1", (alias_vsid,)
+            ).fetchone()
+            if has_msg is not None or has_turn is not None or has_children is not None:
+                raise ValueError(
+                    f"当前会话 `{alias_vsid}` 已有对话记录或绑定关系，请新开一个空会话再执行 `/acpw:sync`。"
+                )
+        else:
+            old_parent = str(old_alias[1])
+            self._db.execute(
+                "UPDATE session_aliases SET parent_vsid = ? WHERE parent_vsid = ?",
+                (old_parent, alias_vsid),
+            )
+            self._db.execute("DELETE FROM session_aliases WHERE alias_vsid = ?", (alias_vsid,))
+
+        ep_row = self._db.execute(
+            "SELECT client_name, backend, pid FROM endpoint_activity WHERE client_vsid = ?", (alias_vsid,)
+        ).fetchone()
+        resolved_client = client_name or (str(ep_row[0]) if ep_row and ep_row[0] else "")
+        resolved_backend = backend or (str(ep_row[1]) if ep_row and ep_row[1] else "") or (
+            self.session_backend(canonical) or ""
+        )
+        resolved_pid = pid or (int(ep_row[2]) if ep_row else 0)
+
+        target_known = (
+            self._db.execute("SELECT 1 FROM sessions WHERE vsid = ?", (target_vsid,)).fetchone() is not None
+            or self._db.execute("SELECT 1 FROM session_aliases WHERE alias_vsid = ?", (target_vsid,)).fetchone()
+            is not None
+        )
+        parent_vsid = target_vsid if target_known else canonical
+        now = time.time()
+
+        # 若规范本体尚未写入 endpoint_activity（旧库升级场景），先将其既有 activity 快照落盘，
+        # 避免后续别名 touch 覆写 activity.ts 时连带抹掉本体原来的最后活跃时间
+        has_root_ep = self._db.execute(
+            "SELECT 1 FROM endpoint_activity WHERE client_vsid = ?", (canonical,)
+        ).fetchone()
+        if has_root_ep is None:
+            root_act = self._db.execute(
+                "SELECT backend, pid, ts FROM activity WHERE vsid = ?", (canonical,)
+            ).fetchone()
+            root_created_row = self._db.execute(
+                "SELECT created_at FROM sessions WHERE vsid = ?", (canonical,)
+            ).fetchone()
+            r_backend = str(root_act[0]) if root_act else ""
+            r_pid = int(root_act[1]) if root_act else 0
+            r_ts = float(root_act[2]) if root_act else (float(root_created_row[0]) if root_created_row else now)
+            self._db.execute(
+                "INSERT OR IGNORE INTO endpoint_activity(client_vsid, canonical_vsid, client_name, backend, pid, ts)"
+                " VALUES(?,?,?,?,?,?)",
+                (canonical, canonical, "", r_backend, r_pid, r_ts),
+            )
+
+        # 清理新建会话时的空占位行，避免在 sessions/activity 中出现重复会话
+        for table in ("messages", "turns", "compactions", "model_choices", "activity", "sessions"):
+            self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (alias_vsid,))
+
+        self._db.execute(
+            "INSERT INTO session_aliases(alias_vsid, canonical_vsid, parent_vsid, created_at) VALUES(?,?,?,?)",
+            (alias_vsid, canonical, parent_vsid, now),
+        )
+        self._db.execute(
+            "INSERT OR REPLACE INTO endpoint_activity(client_vsid, canonical_vsid, client_name, backend, pid, ts)"
+            " VALUES(?,?,?,?,?,?)",
+            (alias_vsid, canonical, resolved_client, resolved_backend, resolved_pid, now),
+        )
+        self._db.commit()
+        return canonical
+
+    def unbind_alias(self, vsid: str) -> str | None:
+        """若 vsid 为别名则仅解除绑定（保留本体与历史），返回原规范 ID；否则返回 None。"""
+        row = self._db.execute(
+            "SELECT canonical_vsid, parent_vsid FROM session_aliases WHERE alias_vsid = ?", (vsid,)
+        ).fetchone()
+        if row is None:
+            return None
+        canonical, parent = str(row[0]), str(row[1])
+        self._db.execute("UPDATE session_aliases SET parent_vsid = ? WHERE parent_vsid = ?", (parent, vsid))
+        self._db.execute("DELETE FROM session_aliases WHERE alias_vsid = ?", (vsid,))
+        self._db.execute("DELETE FROM endpoint_activity WHERE client_vsid = ?", (vsid,))
+        self._db.commit()
+        return canonical
+
+    def session_endpoints(self, vsid: str) -> list[SessionEndpoint]:
+        """返回规范会话的所有关联 ID（本体 + 全部别名），按最近活跃时间倒序排列。"""
+        canonical = self.resolve_vsid(vsid)
+        root_row = self._db.execute("SELECT created_at FROM sessions WHERE vsid = ?", (canonical,)).fetchone()
+        if root_row is None:
+            return []
+        root_created = float(root_row[0])
+        act_row = self._db.execute("SELECT backend, pid, ts FROM activity WHERE vsid = ?", (canonical,)).fetchone()
+        act_backend = str(act_row[0]) if act_row else ""
+        act_pid = int(act_row[1]) if act_row else 0
+        act_ts = float(act_row[2]) if act_row else root_created
+
+        ep_rows = {
+            str(cid): (str(cname or ""), str(b or ""), int(pid), float(ts))
+            for cid, cname, b, pid, ts in self._db.execute(
+                "SELECT client_vsid, client_name, backend, pid, ts FROM endpoint_activity WHERE canonical_vsid = ?",
+                (canonical,),
+            )
+        }
+        aliases = [
+            (str(alias_vsid), str(parent_vsid), float(created_at))
+            for alias_vsid, parent_vsid, created_at in self._db.execute(
+                "SELECT alias_vsid, parent_vsid, created_at FROM session_aliases WHERE canonical_vsid = ?",
+                (canonical,),
+            )
+        ]
+
+        endpoints: list[SessionEndpoint] = []
+        root_ep = ep_rows.get(canonical)
+        if root_ep is not None:
+            cname, bname, pid, ts = root_ep
+        else:
+            cname, bname, pid, ts = "", act_backend, act_pid, act_ts
+        endpoints.append(
+            SessionEndpoint(
+                vsid=canonical,
+                canonical_vsid=canonical,
+                parent_vsid=None,
+                client_name=cname,
+                backend=bname,
+                pid=pid,
+                ts=ts,
+                created_at=root_created,
+            )
+        )
+        for alias_vsid, parent_vsid, created_at in aliases:
+            ep = ep_rows.get(alias_vsid)
+            if ep is not None:
+                cname, bname, pid, ts = ep
+            else:
+                cname, bname, pid, ts = "", act_backend, 0, created_at
+            endpoints.append(
+                SessionEndpoint(
+                    vsid=alias_vsid,
+                    canonical_vsid=canonical,
+                    parent_vsid=parent_vsid,
+                    client_name=cname,
+                    backend=bname,
+                    pid=pid,
+                    ts=ts,
+                    created_at=created_at,
+                )
+            )
+        endpoints.sort(key=lambda e: (e.ts, e.created_at, e.parent_vsid is None), reverse=True)
+        return endpoints
+
+    def recent_messages(self, vsid: str, limit: int = 5) -> list[tuple[str, str]]:
+        """返回会话最近 limit 条 user/assistant 消息（按时间正序）。"""
+        if limit <= 0:
+            return []
+        canonical = self.resolve_vsid(vsid)
+        rows = self._db.execute(
+            "SELECT role, text FROM messages WHERE vsid = ? AND role IN ('user', 'assistant')"
+            " ORDER BY id DESC LIMIT ?",
+            (canonical, limit),
+        ).fetchall()
+        rows.reverse()
+        return [(str(r), str(t)) for r, t in rows]
+
+    def message_count(self, vsid: str) -> int:
+        canonical = self.resolve_vsid(vsid)
+        row = self._db.execute(
+            "SELECT COUNT(*) FROM messages WHERE vsid = ? AND role IN ('user', 'assistant')", (canonical,)
+        ).fetchone()
+        return int(row[0]) if row else 0
+
+    def list_syncable_sessions(
+        self,
+        *,
+        exclude_canonical: str | None = None,
+        cwd: str | None = None,
+        limit: int = 20,
+    ) -> list[tuple[str, str, str | None, str | None, int, float]]:
+        """列出可同步的非空规范会话：(vsid, cwd, title, backend, turns, updated_at)。"""
+        clauses = ["EXISTS (SELECT 1 FROM messages m WHERE m.vsid = s.vsid AND m.role IN ('user', 'assistant'))"]
+        params: list[Any] = []
+        if exclude_canonical is not None:
+            clauses.append("s.vsid != ?")
+            params.append(exclude_canonical)
+        if cwd is not None:
+            clauses.append("s.cwd = ?")
+            params.append(cwd)
+        where = " WHERE " + " AND ".join(clauses)
+        params.append(limit)
+        rows = self._db.execute(
+            "SELECT s.vsid, s.cwd, s.title, a.backend,"
+            " COALESCE((SELECT MAX(m.turn) FROM messages m WHERE m.vsid = s.vsid), 0) AS turns,"
+            " COALESCE(a.ts, s.created_at) AS updated_at"
+            " FROM sessions s LEFT JOIN activity a ON a.vsid = s.vsid"
+            f"{where}"
+            " ORDER BY updated_at DESC, s.created_at DESC, s.vsid DESC"
+            " LIMIT ?",
+            params,
+        ).fetchall()
+        return [
+            (str(vsid), str(row_cwd), title, str(backend) if backend else None, int(turns or 0), float(updated_at))
+            for vsid, row_cwd, title, backend, turns, updated_at in rows
+        ]
 
     def add_message(self, vsid: str, turn: int, role: str, text: str) -> None:
         self._db.execute(
@@ -298,14 +606,38 @@ class Store:
         )
         self._db.commit()
 
-    def touch(self, vsid: str, backend: str, pid: int) -> None:
+    def touch(
+        self,
+        vsid: str,
+        backend: str,
+        pid: int,
+        *,
+        client_vsid: str | None = None,
+        client_name: str | None = None,
+    ) -> None:
+        canonical = self.resolve_vsid(vsid)
+        cid = client_vsid or vsid
+        now = time.time()
+        cname = client_name or ""
+        if not cname:
+            prev = self._db.execute(
+                "SELECT client_name FROM endpoint_activity WHERE client_vsid = ?", (cid,)
+            ).fetchone()
+            if prev and prev[0]:
+                cname = str(prev[0])
         self._db.execute(
-            "INSERT OR REPLACE INTO activity(vsid, backend, pid, ts) VALUES(?,?,?,?)", (vsid, backend, pid, time.time())
+            "INSERT OR REPLACE INTO activity(vsid, backend, pid, ts) VALUES(?,?,?,?)", (canonical, backend, pid, now)
+        )
+        self._db.execute(
+            "INSERT OR REPLACE INTO endpoint_activity(client_vsid, canonical_vsid, client_name, backend, pid, ts)"
+            " VALUES(?,?,?,?,?,?)",
+            (cid, canonical, cname, backend, pid, now),
         )
         self._db.commit()
 
     def session_backend(self, vsid: str) -> str | None:
-        row = self._db.execute("SELECT backend FROM activity WHERE vsid = ?", (vsid,)).fetchone()
+        canonical = self.resolve_vsid(vsid)
+        row = self._db.execute("SELECT backend FROM activity WHERE vsid = ?", (canonical,)).fetchone()
         return str(row[0]) if row else None
 
     def activity(self) -> list[tuple[str, str, int, float, str | None]]:
@@ -367,6 +699,8 @@ class Store:
         for vsid in vsids:
             for table in ("messages", "turns", "compactions", "model_choices", "activity"):
                 self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (vsid,))
+            self._db.execute("DELETE FROM session_aliases WHERE canonical_vsid = ? OR alias_vsid = ?", (vsid, vsid))
+            self._db.execute("DELETE FROM endpoint_activity WHERE canonical_vsid = ? OR client_vsid = ?", (vsid, vsid))
             self._db.execute("DELETE FROM sessions WHERE vsid = ?", (vsid,))
         self._db.commit()
 

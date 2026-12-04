@@ -63,12 +63,14 @@ acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远�
 | `/acpw:mode [序号\|模式名\|yolo]` | 查看或切换模式（`/acpw:mode yolo` 一键免审批） |
 | `/acpw:rename <新标题>` | 重命名当前会话并同步到前端 |
 | `/acpw:retry` | 回退上一轮对话上下文并重发最后一条用户消息 |
+| `/acpw:sync [all\|会话ID\|序号]` | 列出历史会话，或将当前会话绑定到已有会话以跨客户端（如 Toad ⇄ Zed）续聊 |
 
 ## 常用 CLI
 
 ```bash
-acpw status                  # 查看会话（含后端、上次使用的模型、状态和标题）
+acpw status                  # 查看会话（多 ID 绑定时高亮最后活跃 ID）
 acpw status -a               # 查看会话并附带工作目录（cwd）
+acpw status acpw-24          # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）
