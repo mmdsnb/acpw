@@ -1549,3 +1549,102 @@ def test_acpw_sync_alias_binding_auto_switch_and_unbind(tmp_path: Path, monkeypa
         await agent_zed.shutdown()
 
     asyncio.run(run())
+
+
+def test_stale_model_cache_uses_swr_and_pushes_update_on_change(tmp_path: Path, monkeypatch: Any) -> None:
+    """已有过期缓存时 new_session 立即用旧缓存返回，后台异步刷新并在目录变更时推送 ConfigOptionUpdate。"""
+    import acpw.proxy.agent as agent_mod
+
+    store = Store(tmp_path / "acpw.db")
+    stale_ts = time.time() - 3600
+    store.set_setting(
+        "models:b",
+        json.dumps(
+            {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}], "ts": stale_ts}
+        ),
+    )
+
+    gate = asyncio.Event()
+    probed: list[str] = []
+
+    async def slow_probe(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any]:
+        probed.append(backend.name)
+        await gate.wait()
+        return {
+            "option_id": "model",
+            "current": "b1",
+            "options": [{"value": "b1", "name": "B1"}, {"value": "b2", "name": "B2"}],
+        }
+
+    monkeypatch.setattr(agent_mod, "probe_models", slow_probe)
+
+    async def run() -> None:
+        agent = ProxyAgent([Backend("a", ["echo"]), Backend("b", ["echo"])], store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+        backend_client = _StubBackendClient()
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+
+        # 即使 slow_probe 卡在 gate 上，new_session 也必须立即返回，且带上旧缓存的模型列表
+        created = await asyncio.wait_for(agent.new_session(cwd=str(tmp_path)), timeout=1.0)
+        model_opt = next(o for o in (created.config_options or []) if getattr(o, "category", None) == "model")
+        assert [o.value for o in model_opt.options] == ["a/m1", "a/m2", "b/b1"]
+        assert store.cached_models("b") is None
+
+        # 放行后台探测，等待刷新完成并推送新的 ConfigOptionUpdate
+        gate.set()
+        assert agent._probe_task is not None
+        await agent._probe_task
+        assert probed == ["b"]
+        assert store.cached_models("b") is not None
+
+        cfg_updates = [
+            u for sid, u in client.updates if sid == created.session_id and isinstance(u, ConfigOptionUpdate)
+        ]
+        assert len(cfg_updates) == 1
+        refreshed_model = next(
+            o for o in (cfg_updates[0].config_options or []) if getattr(o, "category", None) == "model"
+        )
+        assert [o.value for o in refreshed_model.options] == ["a/m1", "a/m2", "b/b1", "b/b2"]
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_stale_model_cache_swr_skips_update_when_unchanged(tmp_path: Path, monkeypatch: Any) -> None:
+    """后台刷新结果与旧缓存相同时，不重复推送 ConfigOptionUpdate。"""
+    import acpw.proxy.agent as agent_mod
+
+    store = Store(tmp_path / "acpw.db")
+    stale_ts = time.time() - 3600
+    store.set_setting(
+        "models:b",
+        json.dumps(
+            {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}], "ts": stale_ts}
+        ),
+    )
+
+    async def same_probe(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any]:
+        return {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]}
+
+    monkeypatch.setattr(agent_mod, "probe_models", same_probe)
+
+    async def run() -> None:
+        agent = ProxyAgent([Backend("a", ["echo"]), Backend("b", ["echo"])], store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+        backend_client = _StubBackendClient()
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        assert agent._probe_task is not None
+        await agent._probe_task
+        assert store.cached_models("b") is not None
+        cfg_updates = [
+            u for sid, u in client.updates if sid == created.session_id and isinstance(u, ConfigOptionUpdate)
+        ]
+        assert cfg_updates == []
+        await agent.shutdown()
+
+    asyncio.run(run())

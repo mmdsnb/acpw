@@ -222,6 +222,7 @@ class ProxyAgent:
         self._handoff_max_chars = int(os.environ.get("ACPW_HANDOFF_MAX_CHARS", "120000"))
         self._load_max_turns = int(os.environ.get("ACPW_LOAD_MAX_TURNS", "10"))
         self._probe_failed: dict[str, float] = {}
+        self._probe_task: asyncio.Task[None] | None = None
         self._bridges = BridgePool()
         self._backend_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
@@ -1903,25 +1904,70 @@ class ProxyAgent:
 
     async def _probe_missing(self, cwd: str) -> None:
         now = time.monotonic()
-        todo = {
-            name: backend
-            for name, backend in self._backends.items()
-            if name != self._name
-            and self._store.cached_models(name) is None
-            and (name not in self._probe_failed or now - self._probe_failed[name] >= PROBE_FAILURE_BACKOFF)
-        }
-        if not todo:
+        blocking: dict[str, Backend] = {}
+        stale: dict[str, Backend] = {}
+        for name, backend in self._backends.items():
+            if name == self._name or self._store.cached_models(name) is not None:
+                continue
+            if name in self._probe_failed and now - self._probe_failed[name] < PROBE_FAILURE_BACKOFF:
+                continue
+            # 已有过期缓存时走 SWR（先用旧缓存秒返、后台异步刷新），仅首次全空时同步阻塞探测
+            if self._store.cached_models(name, ttl=None) is None:
+                blocking[name] = backend
+            else:
+                stale[name] = backend
+
+        if stale:
+            self._schedule_stale_probe(stale, cwd)
+        if blocking:
+            await self._run_probe_batch(blocking, cwd, notify_on_change=False)
+
+    def _schedule_stale_probe(self, targets: dict[str, Backend], cwd: str) -> None:
+        if self._closed or (self._probe_task is not None and not self._probe_task.done()):
             return
-        results = await asyncio.gather(*(probe_models(backend, cwd) for backend in todo.values()))
-        ready = []
-        for name, data in zip(todo, results, strict=False):
+
+        async def _refresh() -> None:
+            try:
+                await self._run_probe_batch(targets, cwd, notify_on_change=True)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                log(f"background model probe failed: {exc!r}")
+
+        task = asyncio.create_task(_refresh())
+        self._probe_task = task
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    async def _run_probe_batch(
+        self, targets: dict[str, Backend], cwd: str, *, notify_on_change: bool
+    ) -> None:
+        old_sigs = {
+            name: _catalog_signature(self._store.cached_models(name, ttl=None))
+            for name in targets
+        }
+        results = await asyncio.gather(*(probe_models(backend, cwd) for backend in targets.values()))
+        if self._closed:
+            return
+        ready: list[str] = []
+        changed = False
+        for name, data in zip(targets, results, strict=False):
             if data is not None:
                 self._store.cache_models(name, data)
                 self._probe_failed.pop(name, None)
                 ready.append(name)
+                if _catalog_signature(data) != old_sigs[name]:
+                    changed = True
             else:
                 self._probe_failed[name] = time.monotonic()
         log(f"probed model catalogs: {', '.join(ready) or 'none'}")
+        if notify_on_change and changed and not self._closed and self._client is not None:
+            for sess in list(self._sessions.values()):
+                with contextlib.suppress(Exception):
+                    await self._client.session_update(
+                        sess.vsid,
+                        ConfigOptionUpdate(config_options=self._synth_options(sess.vsid, sess.native_config_options)),
+                    )
 
     def _model_id(self, name: str) -> str:
         data = self._store.cached_models(name, ttl=None) or {}
@@ -2411,6 +2457,12 @@ def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int) -> str:
     marker = "...[更早的对话已截断]...\n"
     keep = max(0, max_chars - len(marker))
     return marker + full[-keep:] if keep else marker.rstrip()
+
+
+def _catalog_signature(data: dict[str, Any] | None) -> tuple[Any, Any] | None:
+    if data is None:
+        return None
+    return (data.get("option_id"), data.get("options"))
 
 
 def _format_interrupt_notice(reason: str) -> str:
