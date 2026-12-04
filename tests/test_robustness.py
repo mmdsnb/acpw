@@ -37,6 +37,7 @@ from acp.schema import (
     SystemPrompt,
     TextContentBlock,
     ToolCallStart,
+    UsageUpdate,
 )
 
 from acpw.cli import _http_agent_factory
@@ -895,3 +896,126 @@ def test_probe_missing_runs_when_monotonic_clock_is_small(tmp_path: Path, monkey
     asyncio.run(agent._probe_missing(str(tmp_path)))
     assert probed == ["b"]
     assert store.cached_models("b") is not None
+
+
+def test_load_session_preserves_backend_commands_during_suppressed_restore(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """load_session 重建期间后端在 new_session/set_config_option 窗口发出的命令列表不应被吞掉。"""
+    store = Store(tmp_path / "acpw.db")
+    store.add_session("acpw-1", str(tmp_path))
+    store.add_message("acpw-1", 1, "user", "hi")
+    store.add_message("acpw-1", 1, "assistant", "hello")
+    store.set_model_choice("acpw-1", "a", "m2")
+
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["echo"])], store, backend_name="a")
+    agent.on_connect(client)
+
+    class _CmdsDuringSetupClient(_StubBackendClient):
+        async def new_session(self, *args: Any, **kwargs: Any) -> NewSessionResponse:
+            resp = await super().new_session(*args, **kwargs)
+            # 模拟后端在 _bind 之前就抢先推送命令（及噪音 usage）
+            await agent.forward_update(
+                resp.session_id,
+                AvailableCommandsUpdate(available_commands=[AvailableCommand(name="early", description="early")]),
+            )
+            await agent.forward_update(resp.session_id, UsageUpdate(used=0, size=1000))
+            return resp
+
+        async def set_config_option(
+            self, config_id: str, session_id: str, value: Any
+        ) -> SetSessionConfigOptionResponse:
+            resp = await super().set_config_option(config_id, session_id, value)
+            # 模拟 opencode/agy 在抑制窗口内推送完整原生命令
+            await agent.forward_update(
+                session_id,
+                AvailableCommandsUpdate(available_commands=[AvailableCommand(name="compact", description="native")]),
+            )
+            await agent.forward_update(session_id, UsageUpdate(used=0, size=1000))
+            return resp
+
+    bc = _CmdsDuringSetupClient()
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda cmd, proxy: _Proc(bc))
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        await agent.load_session(cwd=str(tmp_path), session_id="acpw-1")
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+
+        assert not [u for _, u in client.updates if isinstance(u, UsageUpdate)]
+        cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 1
+        names = [c.name for c in cmd_updates[0].available_commands]
+        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "compact"]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """跨后端切换时屏蔽空会话的 usage_update(0)，并在切换成功后合并推送新后端命令。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    store.cache_models("a", {"option_id": "model", "current": "m1", "options": [{"value": "m1", "name": "M1"}]})
+    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+
+    class _SwitchBackendClient(_StubBackendClient):
+        def __init__(self, proxy: ProxyAgent, *, cmds: list[AvailableCommand], **kw: Any) -> None:
+            super().__init__(**kw)
+            self._proxy = proxy
+            self._cmds = cmds
+
+        async def set_config_option(
+            self, config_id: str, session_id: str, value: Any
+        ) -> SetSessionConfigOptionResponse:
+            resp = await super().set_config_option(config_id, session_id, value)
+            await self._proxy.forward_update(session_id, UsageUpdate(used=0, size=1000))
+            await self._proxy.forward_update(session_id, AvailableCommandsUpdate(available_commands=self._cmds))
+            return resp
+
+    agent = ProxyAgent([Backend("a", ["a"]), Backend("b", ["b"])], store, backend_name="a")
+    agent.on_connect(client)
+
+    bc_a = _SwitchBackendClient(agent, cmds=[AvailableCommand(name="old_only", description="a")], models=["m1"])
+    bc_b = _SwitchBackendClient(agent, cmds=[AvailableCommand(name="new_cmd", description="b")], models=["b1"])
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    def fake_proc(cmd: list[str], proxy: ProxyAgent) -> _StubBackendProc:
+        return _Proc(bc_b if cmd == ["b"] else bc_a)
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", fake_proc)
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        await agent.prompt(vsid, [TextContentBlock(text="hello")])
+        client.updates.clear()
+
+        await agent.set_config_option("model", vsid, "b/b1")
+        assert not [u for _, u in client.updates if isinstance(u, UsageUpdate)]
+        cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
+        assert len(cmd_updates) == 1
+        assert [c.name for c in cmd_updates[0].available_commands] == [
+            "acpw:status",
+            "acpw:model",
+            "acpw:mode",
+            "acpw:rename",
+            "new_cmd",
+        ]
+        await agent.shutdown()
+
+    asyncio.run(run())

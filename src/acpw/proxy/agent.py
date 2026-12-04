@@ -5,6 +5,7 @@ import contextlib
 import os
 import re
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, cast
@@ -186,7 +187,8 @@ class ProxyAgent:
         self._init_kwargs: dict[str, Any] | None = None
         self._sessions: dict[str, _Session] = {}
         self._b2v: dict[str, str] = {}
-        self._suppressed_bsids: set[str] = set()
+        self._suppressed_bsids: dict[str, int] = {}
+        self._pending_commands: dict[str, list[AvailableCommand]] = {}
         self._client_compaction = False
         self._request_timeout = float(os.environ.get("ACPW_REQUEST_TIMEOUT", "120"))
         self._stall_timeout = float(os.environ.get("ACPW_STALL_TIMEOUT", "600"))
@@ -619,8 +621,34 @@ class ProxyAgent:
 
     # ---- 后端转发 ----
 
+    @contextlib.contextmanager
+    def _suppress(self, bsid: str) -> Iterator[None]:
+        self._suppressed_bsids[bsid] = self._suppressed_bsids.get(bsid, 0) + 1
+        try:
+            yield
+        finally:
+            n = self._suppressed_bsids.get(bsid, 0) - 1
+            if n <= 0:
+                self._suppressed_bsids.pop(bsid, None)
+            else:
+                self._suppressed_bsids[bsid] = n
+
     async def forward_update(self, bsid: str, update: Any) -> None:
         vsid = self._b2v.get(bsid)
+        if isinstance(update, AvailableCommandsUpdate):
+            # 建会话或静默交接阶段后端推送的命令列表先暂存，避免在未绑定或抑制窗口内被丢弃
+            if vsid is None or bsid in self._suppressed_bsids:
+                self._pending_commands[bsid] = list(update.available_commands)
+                return
+            self._pending_commands.pop(bsid, None)
+            sess = self._sessions.get(vsid)
+            if sess is not None:
+                sess.commands_sent = True
+            if self._client is not None:
+                await self._client.session_update(
+                    vsid, AvailableCommandsUpdate(available_commands=_synth_commands(update.available_commands))
+                )
+            return
         if vsid is None or bsid in self._suppressed_bsids:
             return
         sess = self._sessions.get(vsid)
@@ -652,13 +680,7 @@ class ProxyAgent:
                 self._update_native_mode_id(sess, update.current_mode_id)
                 if sess.yolo and not _has_native_yolo_session(sess):
                     return  # 代理层 YOLO 生效期间，不让后端的默认模式回推覆盖前端显示
-        elif isinstance(update, AvailableCommandsUpdate):
-            if sess is not None:
-                sess.commands_sent = True
-            await self._client.session_update(
-                vsid, AvailableCommandsUpdate(available_commands=_synth_commands(update.available_commands))
-            )
-            return
+
         elif isinstance(update, (ToolCallStart, ToolCallProgress)):
             if sess is not None and sess.assistant_buf:
                 sess.pending_break = True
@@ -716,8 +738,17 @@ class ProxyAgent:
 
     # ---- /acpw:* 斜杠命令 ----
 
+    async def _push_commands(self, sess: _Session, commands: list[AvailableCommand] | None) -> None:
+        sess.commands_sent = True
+        if self._client is None:
+            return
+        with contextlib.suppress(Exception):
+            await self._client.session_update(
+                sess.vsid, AvailableCommandsUpdate(available_commands=_synth_commands(commands))
+            )
+
     def _schedule_commands_update(self, vsid: str) -> None:
-        """在 new_session / load_session / resume_session 返回后异步声明 /acpw:* 命令；若后端已推送则不覆盖。"""
+        """在 new_session / load_session / resume_session 返回后异步声明 /acpw:* 命令；若后端已推送则合并下发。"""
         if self._client is None or self._closed:
             return
         sess = self._sessions.get(vsid)
@@ -731,13 +762,8 @@ class ProxyAgent:
             current = self._sessions.get(vsid)
             if current is None or current.commands_sent:
                 return
-            current.commands_sent = True
-            try:
-                await self._client.session_update(
-                    vsid, AvailableCommandsUpdate(available_commands=_synth_commands(None))
-                )
-            except Exception:
-                pass
+            pending = self._pending_commands.pop(current.bsid, None) if current.bsid is not None else None
+            await self._push_commands(current, pending)
 
         task = asyncio.create_task(_send())
         self._bg_tasks.add(task)
@@ -1179,8 +1205,7 @@ class ProxyAgent:
     ) -> None:
         """重建或跨后端切换后对齐模式与 YOLO 状态（持 _backend_lock 期间调用，不走 _call）。"""
         desired = YOLO_MODE_ID if sess.yolo else self._store.get_mode(sess.vsid)
-        self._suppressed_bsids.add(bsid)
-        try:
+        with self._suppress(bsid):
             if desired == YOLO_MODE_ID:
                 native_yolo = _find_native_yolo_id(sess)
                 if native_yolo is not None:
@@ -1241,8 +1266,6 @@ class ProxyAgent:
                         self._update_native_mode_id(sess, desired)
                     except Exception as exc:
                         log(f"restore mode {desired} on {sess.vsid} failed: {exc!r}")
-        finally:
-            self._suppressed_bsids.discard(bsid)
         if push_update:
             await self._notify_mode(sess.vsid, self._synth_modes(sess).current_mode_id)
 
@@ -1273,7 +1296,8 @@ class ProxyAgent:
         if bsid is None:
             return
         self._b2v.pop(bsid, None)
-        self._suppressed_bsids.discard(bsid)
+        self._suppressed_bsids.pop(bsid, None)
+        self._pending_commands.pop(bsid, None)
         backend = self._backend
         if backend is None or not backend.alive:
             return
@@ -1339,6 +1363,8 @@ class ProxyAgent:
                 sess.needs_rebuild = True
                 sess.bsid = None
         self._b2v.clear()
+        self._suppressed_bsids.clear()
+        self._pending_commands.clear()
         self._backend = BackendProcess(self._cmd, self)
         try:
             init = await asyncio.wait_for(self._backend.start(self._init_kwargs or {}), timeout=self._request_timeout)
@@ -1435,10 +1461,13 @@ class ProxyAgent:
             sess.native_config_options = list(created.config_options) if created.config_options is not None else None
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
-            await self._apply_choice(vsid, created.session_id)
-            self._record_default_model(vsid, self._name, created.config_options)
-            await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
-            await self._inject_handoff(vsid, created.session_id)
+            with self._suppress(created.session_id):
+                await self._apply_choice(vsid, created.session_id)
+                self._record_default_model(vsid, self._name, created.config_options)
+                await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
+                await self._inject_handoff(vsid, created.session_id)
+            if sess.commands_sent and created.session_id in self._pending_commands:
+                await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))
 
     def _bind(self, sess: _Session, bsid: str) -> None:
         if sess.bsid is not None and sess.bsid != bsid:
@@ -1459,17 +1488,15 @@ class ProxyAgent:
         compacted = self._store.latest_completed(vsid) is not None
         log(f"inject handoff for {vsid} ({'summary+tail' if compacted else 'full history'} -> {bsid})")
         target = backend if backend is not None else self._require_backend()
-        self._suppressed_bsids.add(bsid)
-        try:
-            await self._prompt_with_watchdog(target, bsid, [TextContentBlock(text=body)], {}, locked=True)
-            if sess is not None and pending_sp:
-                sess.pending_system_prompt = None
-        except BackendGone:
-            raise
-        except Exception as exc:  # 注入失败不影响主流程，交接降级为空
-            log(f"handoff injection failed: {exc!r}")
-        finally:
-            self._suppressed_bsids.discard(bsid)
+        with self._suppress(bsid):
+            try:
+                await self._prompt_with_watchdog(target, bsid, [TextContentBlock(text=body)], {}, locked=True)
+                if sess is not None and pending_sp:
+                    sess.pending_system_prompt = None
+            except BackendGone:
+                raise
+            except Exception as exc:  # 注入失败不影响主流程，交接降级为空
+                log(f"handoff injection failed: {exc!r}")
 
     def _handoff_material(self, vsid: str) -> str | None:
         compacted = self._store.latest_completed(vsid)
@@ -1625,20 +1652,20 @@ class ProxyAgent:
         if not choice:
             return
         backend = self._require_backend()
-        self._suppressed_bsids.add(bsid)
-        try:
-            await asyncio.wait_for(
-                backend.client.set_config_option(config_id=self._model_id(self._name), session_id=bsid, value=choice),
-                timeout=self._request_timeout,
-            )
-        except TimeoutError as exc:
-            log(f"apply model choice timed out for {vsid}; stopping backend")
-            await self._stop_backend_locked()
-            raise BackendGone(f"set_config_option timeout {self._request_timeout:.0f}s") from exc
-        except Exception as exc:  # 模型不可用时退回后端默认，不阻塞重建
-            log(f"apply model choice failed for {vsid}: {exc!r}")
-        finally:
-            self._suppressed_bsids.discard(bsid)
+        with self._suppress(bsid):
+            try:
+                await asyncio.wait_for(
+                    backend.client.set_config_option(
+                        config_id=self._model_id(self._name), session_id=bsid, value=choice
+                    ),
+                    timeout=self._request_timeout,
+                )
+            except TimeoutError as exc:
+                log(f"apply model choice timed out for {vsid}; stopping backend")
+                await self._stop_backend_locked()
+                raise BackendGone(f"set_config_option timeout {self._request_timeout:.0f}s") from exc
+            except Exception as exc:  # 模型不可用时退回后端默认，不阻塞重建
+                log(f"apply model choice failed for {vsid}: {exc!r}")
 
     async def _switch(self, vsid: str, target_name: str, raw_model: str) -> list[Any]:
         async with self._backend_lock:
@@ -1653,41 +1680,45 @@ class ProxyAgent:
                 await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
                 created = await self._new_session(new, target_name, sess, timeout=self._request_timeout)
                 temp_bsid = created.session_id
-                # 交接期间先建立反向映射，防止新后端发起权限/文件回调时 KeyError
+                # 交接期间先建立反向映射并屏蔽中间状态通知（如空会话的 usage_update(0)）
                 self._b2v[temp_bsid] = vsid
-                resp = await asyncio.wait_for(
-                    new.client.set_config_option(
-                        config_id=self._model_id(target_name), session_id=temp_bsid, value=raw_model
-                    ),
-                    timeout=self._request_timeout,
-                )
-                native = list(resp.config_options or [])
-                await self._inject_handoff(vsid, temp_bsid, backend=new)
+                with self._suppress(temp_bsid):
+                    resp = await asyncio.wait_for(
+                        new.client.set_config_option(
+                            config_id=self._model_id(target_name), session_id=temp_bsid, value=raw_model
+                        ),
+                        timeout=self._request_timeout,
+                    )
+                    native = list(resp.config_options or [])
+                    await self._inject_handoff(vsid, temp_bsid, backend=new)
             except Exception as exc:
                 if temp_bsid is not None:
                     self._b2v.pop(temp_bsid, None)
+                    self._pending_commands.pop(temp_bsid, None)
                 await new.stop()
                 raise RequestError(-32000, f"切换到 {target_name} 失败: {exc}") from exc
 
-            for other_vsid, other in self._sessions.items():
-                if other_vsid != vsid and other.bsid is not None:
-                    other.needs_rebuild = True
-                    other.bsid = None
-            await self._stop_backend_locked()
-            self._backend = new
-            self._name = target_name
-            self._cmd = target.cmd
-            self._b2v.clear()
-            sess.bsid = None
-            self._bind(sess, created.session_id)
-            sess.native_modes = created.modes
-            sess.native_config_options = list(native)
-            sess.needs_rebuild = False
-            self._store.set_model_choice(vsid, target_name, raw_model)
-            self._store.set_setting("last_backend", target_name)
-            self._store.touch(vsid, target_name, os.getpid())
-            self._seed_catalog(target_name, native)
-            await self._reconcile_mode_after_create(sess, new, created.session_id, push_update=True)
+            with self._suppress(created.session_id):
+                for other_vsid, other in self._sessions.items():
+                    if other_vsid != vsid and other.bsid is not None:
+                        other.needs_rebuild = True
+                        other.bsid = None
+                await self._stop_backend_locked()
+                self._backend = new
+                self._name = target_name
+                self._cmd = target.cmd
+                self._b2v.clear()
+                sess.bsid = None
+                self._bind(sess, created.session_id)
+                sess.native_modes = created.modes
+                sess.native_config_options = list(native)
+                sess.needs_rebuild = False
+                self._store.set_model_choice(vsid, target_name, raw_model)
+                self._store.set_setting("last_backend", target_name)
+                self._store.touch(vsid, target_name, os.getpid())
+                self._seed_catalog(target_name, native)
+                await self._reconcile_mode_after_create(sess, new, created.session_id, push_update=True)
+            await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))
             return native
 
     async def _close_turn(self, sess: _Session, turn: int, reason: str) -> None:
