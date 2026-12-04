@@ -649,22 +649,33 @@ class Store:
             )
         ]
 
+    def non_empty_vsids(self) -> set[str]:
+        """返回至少含有一条消息、轮次或压缩摘要的会话 ID 集合。"""
+        rows = self._db.execute(
+            """
+            SELECT vsid FROM messages
+            UNION
+            SELECT vsid FROM turns
+            UNION
+            SELECT vsid FROM compactions
+            """
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
     def clean_candidates(self) -> list[tuple[str, int, float, bool]]:
         """返回 (vsid, pid, ts, is_empty) 列表，供 clean 按空会话或过期天数筛选。"""
+        non_empty = self.non_empty_vsids()
         rows = self._db.execute(
             """
             SELECT s.vsid,
                    COALESCE(a.pid, 0) AS pid,
-                   COALESCE(a.ts, s.created_at) AS ts,
-                   NOT EXISTS (SELECT 1 FROM messages m WHERE m.vsid = s.vsid)
-                   AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.vsid = s.vsid)
-                   AND NOT EXISTS (SELECT 1 FROM compactions c WHERE c.vsid = s.vsid) AS is_empty
+                   COALESCE(a.ts, s.created_at) AS ts
             FROM sessions s
             LEFT JOIN activity a ON a.vsid = s.vsid
             ORDER BY ts DESC, s.created_at DESC
             """
         ).fetchall()
-        return [(str(vsid), int(pid), float(ts), bool(is_empty)) for vsid, pid, ts, is_empty in rows]
+        return [(str(vsid), int(pid), float(ts), str(vsid) not in non_empty) for vsid, pid, ts in rows]
 
     def list_sessions(
         self, cwd: str | None = None, *, limit: int = 50, offset: int = 0

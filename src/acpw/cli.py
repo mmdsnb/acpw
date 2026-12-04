@@ -693,6 +693,16 @@ def _status_detail(store: Store, raw_id: str, *, color: bool) -> int:
     return 0
 
 
+def _format_state_cell(is_alive: bool, is_empty: bool, *, color: bool) -> tuple[str, int]:
+    """格式化 status 列表中的 state 列：空会话追加 [empty] 标识。"""
+    base = "alive" if is_alive else "exited"
+    plain = f"{base}[empty]" if is_empty else base
+    colored = _ansi(base, "32" if is_alive else "2", color)
+    if is_empty:
+        colored += _ansi("[empty]", "33", color)
+    return colored, len(plain)
+
+
 def _status(home: str | None, *, show_all: bool = False, session_id: str | None = None) -> int:
     db = _db_path(home)
     color = _use_color()
@@ -704,33 +714,34 @@ def _status(home: str | None, *, show_all: bool = False, session_id: str | None 
             print(f"no active sessions in {db}")
             print("sessions appear here once a client connects through `acpw acp`")
             return 0
-        items: list[tuple[str, int, str, str, str, str, str, str]] = []
+        non_empty = store.non_empty_vsids()
+        items: list[tuple[str, int, str, str, str, int, str, str, str]] = []
         for vsid, backend, pid, ts, title in rows:
             endpoints = store.session_endpoints(vsid)
             sess_col, sess_len = _format_session_ids_cell(vsid, endpoints, color=color)
             model = store.last_model(vsid, backend) or "-"
             is_alive = any(_alive(ep.pid) for ep in endpoints if ep.pid > 0) or _alive(pid)
-            state = "alive" if is_alive else "exited"
+            state_col, state_len = _format_state_cell(is_alive, vsid not in non_empty, color=color)
             latest_ts = max([ts, *(ep.ts for ep in endpoints)])
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(latest_ts))
             cwd = (store.get_cwd(vsid) or "-") if show_all else ""
             label = _preview(title or store.first_user_text(vsid) or "-")
-            items.append((sess_col, sess_len, backend, model, state, stamp, cwd, label))
+            items.append((sess_col, sess_len, backend, model, state_col, state_len, stamp, cwd, label))
         w_sess = max(len("session"), *(r[1] for r in items))
         w_back = max(len("backend"), *(len(r[2]) for r in items))
         w_model = max(len("model"), *(len(r[3]) for r in items))
-        w_cwd = max(len("cwd"), *(len(r[6]) for r in items)) if show_all else 0
+        w_state = max(len("state"), *(r[5] for r in items))
+        w_cwd = max(len("cwd"), *(len(r[7]) for r in items)) if show_all else 0
         cwd_hdr = f"  {'cwd':<{w_cwd}}" if show_all else ""
         print(
             f"{'session':<{w_sess}}  {'backend':<{w_back}}  {'model':<{w_model}}  "
-            f"{'state':<6}  {'last seen':<19}{cwd_hdr}  title"
+            f"{'state':<{w_state}}  {'last seen':<19}{cwd_hdr}  title"
         )
-        for sess_col, sess_len, backend, model, state, stamp, cwd, label in items:
+        for sess_col, sess_len, backend, model, state_col, state_len, stamp, cwd, label in items:
             cwd_col = f"  {cwd:<{w_cwd}}" if show_all else ""
-            state_col = _ansi(f"{state:<6}", "32" if state == "alive" else "2", color)
             print(
                 f"{_pad(sess_col, sess_len, w_sess)}  {backend:<{w_back}}  {model:<{w_model}}  "
-                f"{state_col}  {stamp:<19}{cwd_col}  {label}"
+                f"{_pad(state_col, state_len, w_state)}  {stamp:<19}{cwd_col}  {label}"
             )
     return 0
 

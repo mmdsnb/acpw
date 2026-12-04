@@ -106,7 +106,9 @@ def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pyte
         cli.main(["backend", "add", "-r", "x", "agent", "acp"])
 
 
-def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_status_shows_activity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     store = Store(tmp_path / "acpw.db")
     store.touch("acpw-1", "plain", 999999999)
     store.add_session("acpw-2", str(tmp_path))
@@ -117,24 +119,38 @@ def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str
     store.set_title("acpw-3", "Fix login")
     store.cache_models("cached-be", {"option_id": "model", "current": "gemini-2.5-pro", "options": []})
     store.touch("acpw-3", "cached-be", 999999999)
+    store.add_session("acpw-4", str(tmp_path))
+    store.touch("acpw-4", "plain", os.getpid())
     store.close()
 
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
     assert cli.main(["status", "--home", str(tmp_path)]) == 0
     out = capsys.readouterr().out
-    assert "model" in out.splitlines()[0]
-    assert "acpw-1" in out
-    assert "test" in out
-    assert "claude-sonnet-4" in out  # 显式记录的模型
-    assert "gemini-2.5-pro" in out  # 无显式记录时回退后端缓存默认模型
-    assert "exited" in out
-    assert "帮我排查超时问题" in out  # 无标题时回退首条用户消息
-    assert "Fix login" in out
-    assert "cwd" not in out.splitlines()[0]
+    lines = out.splitlines()
+    assert "model" in lines[0]
+    row_by_id = {line.split()[0]: line for line in lines[1:]}
+    assert "exited[empty]" in row_by_id["acpw-1"]
+    assert "claude-sonnet-4" in row_by_id["acpw-2"]  # 显式记录的模型
+    assert "帮我排查超时问题" in row_by_id["acpw-2"]  # 无标题时回退首条用户消息
+    assert "exited " in row_by_id["acpw-2"] and "exited[empty]" not in row_by_id["acpw-2"]
+    assert "gemini-2.5-pro" in row_by_id["acpw-3"]  # 无显式记录时回退后端缓存默认模型
+    assert "Fix login" in row_by_id["acpw-3"]
+    assert "exited[empty]" in row_by_id["acpw-3"]  # 仅标题无内容仍为空会话
+    assert "alive[empty]" in row_by_id["acpw-4"]
+    assert "cwd" not in lines[0]
 
     assert cli.main(["status", "-a", "--home", str(tmp_path)]) == 0
     out_all = capsys.readouterr().out
     assert "cwd" in out_all.splitlines()[0]
     assert str(tmp_path) in out_all
+
+    monkeypatch.delenv("NO_COLOR", raising=False)
+    monkeypatch.setenv("FORCE_COLOR", "1")
+    assert cli.main(["status", "--home", str(tmp_path)]) == 0
+    out_color = capsys.readouterr().out
+    assert "\x1b[32malive\x1b[0m\x1b[33m[empty]\x1b[0m" in out_color
+    assert "\x1b[2mexited\x1b[0m\x1b[33m[empty]\x1b[0m" in out_color
 
 
 def test_clean_default_removes_only_empty_exited_sessions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
