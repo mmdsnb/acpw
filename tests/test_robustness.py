@@ -875,3 +875,23 @@ def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_probe_missing_runs_when_monotonic_clock_is_small(tmp_path: Path, monkeypatch: Any) -> None:
+    """开机不足 60 秒（time.monotonic() < PROBE_FAILURE_BACKOFF）时，从未失败过的后端仍应被正常探测。"""
+    import acpw.proxy.agent as agent_mod
+
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("a", ["echo"]), Backend("b", ["echo"])], store, backend_name="a")
+    probed: list[str] = []
+
+    async def fake_probe(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any]:
+        probed.append(backend.name)
+        return {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]}
+
+    monkeypatch.setattr(agent_mod.time, "monotonic", lambda: 12.0)
+    monkeypatch.setattr(agent_mod, "probe_models", fake_probe)
+
+    asyncio.run(agent._probe_missing(str(tmp_path)))
+    assert probed == ["b"]
+    assert store.cached_models("b") is not None

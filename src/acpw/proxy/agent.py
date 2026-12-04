@@ -1519,7 +1519,7 @@ class ProxyAgent:
             for name, backend in self._backends.items()
             if name != self._name
             and self._store.cached_models(name) is None
-            and (now - self._probe_failed.get(name, 0.0) >= PROBE_FAILURE_BACKOFF)
+            and (name not in self._probe_failed or now - self._probe_failed[name] >= PROBE_FAILURE_BACKOFF)
         }
         if not todo:
             return
