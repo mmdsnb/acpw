@@ -9,7 +9,7 @@
 
 - **换模型 = 换 Agent**：聚合多个 ACP 后端（OpenCode、Qoder、Antigravity 等），选另一个后端的模型即热切换并自动交接上下文。
 - **断线 / 超额不断聊**：后端崩溃或额度耗尽时保留会话与历史，切换后端接着聊。
-- **远程 Agent 直连本机（`-r`）**：SSH 远程后端自动桥接本机文件系统与终端，无需同步代码。
+- **远程 Agent 直连本机（`-r`，实验性）**：SSH 远程后端通过反隧道桥接本机文件系统与终端，适用于无法在本机运行的远端 Agent。
 - **统一 YOLO 与斜杠命令**：为任意后端提供代理级 YOLO 免审批模式，以及通用的 `/acpw:*` 会话管理命令。
 
 [English](README.en.md)
@@ -30,10 +30,10 @@ uv tool install git+https://github.com/mmdsnb/acpw   # 从 GitHub 源码安装�
 ```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # 远程后端：自动桥接本机文件与终端
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [实验性] 远程后端：桥接本机文件与终端
 ```
 
-> 远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。
+> `-r` 为**实验性特性**，仅建议在 Agent 无法在本机运行时使用（如只需网络代理，优先在本机运行 Agent 并配 `HTTPS_PROXY`）。远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。`-r` 下客户端注入的 `stdio` MCP 与 Agent 原生工具仍运行在远端。
 
 ### 2. 自检（可选）
 

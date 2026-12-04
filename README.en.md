@@ -9,7 +9,7 @@ An [Agent Client Protocol (ACP)](https://agentclientprotocol.com) session-keepin
 
 - **Pick a model = switch the agent**: Merge multiple ACP backends (OpenCode, Qoder, Antigravity, etc.) into one picker; choosing another backend hot-swaps and hands off context automatically.
 - **Keep going across crashes & quota limits**: If a backend exits or hits rate limits, switch to another backend and continue the same session.
-- **Remote agents on local files (`-r`)**: Add `-r` for SSH backends to automatically bridge your local filesystem and shell—no code syncing needed.
+- **Remote agents on local files (`-r`, experimental)**: Add `-r` for SSH backends to bridge your local filesystem and shell over an SSH reverse tunnel when an agent cannot run locally.
 - **Built-in YOLO & slash commands**: Proxy-level YOLO auto-approve for any backend, plus `/acpw:*` commands usable in any client.
 
 [中文](README.md)
@@ -30,10 +30,10 @@ uv tool install git+https://github.com/mmdsnb/acpw   # install from GitHub sourc
 ```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # remote backend: bridges local fs/shell
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [Experimental] remote backend: bridges local fs/shell
 ```
 
-> Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically.
+> `-r` is **experimental** and intended only when an agent cannot run locally (if you only need network proxying, run the agent locally with `HTTPS_PROXY` instead). Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically. Under `-r`, client-injected `stdio` MCP servers and the agent's built-in tools still run on the remote host.
 
 ### 2. Check (optional)
 
