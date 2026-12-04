@@ -178,7 +178,13 @@ class ProxyAgent:
     """对客户端伪装成单个 ACP agent，内部持有可替换的后端。"""
 
     def __init__(
-        self, backends: list[Backend], store: Store, backend_name: str | None = None, *, unstable: bool = False
+        self,
+        backends: list[Backend],
+        store: Store,
+        backend_name: str | None = None,
+        *,
+        unstable: bool = False,
+        explicit_backend: bool = False,
     ) -> None:
         assert backends, "at least one backend"
         self._backends = {b.name: b for b in backends}
@@ -186,6 +192,7 @@ class ProxyAgent:
         self._cmd = self._backends[self._name].cmd
         self._store = store
         self._unstable = unstable
+        self._explicit_backend = explicit_backend
         self._client: Any = None
         self._client_caps: ClientCapabilities | None = None
         self._backend: BackendProcess | None = None
@@ -330,6 +337,7 @@ class ProxyAgent:
             sess.mcp_servers = mcp_servers
         if system_prompt is not None:
             sess.system_prompt = system_prompt
+        await self._align_backend_for_restore(session_id)
         await self._ensure_session(session_id)
         self._store.touch(session_id, self._name, os.getpid())
         await self._probe_missing(sess.cwd)
@@ -1516,6 +1524,32 @@ class ProxyAgent:
             log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
             await self._bridges.close(name)
             return await attempt(extra, False)
+
+    async def _align_backend_for_restore(self, vsid: str) -> None:
+        """恢复已有会话时优先切回该会话上次使用的后端，避免被全局 last_backend 串台。"""
+        if self._explicit_backend:
+            return
+        saved = self._store.session_backend(vsid)
+        if not saved or saved == self._name or saved not in self._backends:
+            return
+        async with self._backend_lock:
+            sess = self._sessions.get(vsid)
+            if sess is not None and sess.bsid is not None and not sess.needs_rebuild:
+                return
+            if self._name == saved:
+                return
+            if any(s.busy for s in self._sessions.values()):
+                log(f"restore {vsid}: keep backend {self._name} (another session is busy)")
+                return
+            prev_name, prev_cmd = self._name, self._cmd
+            log(f"restore {vsid}: switching backend {prev_name} -> {saved}")
+            self._name = saved
+            self._cmd = self._backends[saved].cmd
+            try:
+                await self._spawn_backend_locked()
+            except Exception:
+                self._name, self._cmd = prev_name, prev_cmd
+                raise
 
     async def _ensure_session(self, vsid: str) -> None:
         sess = self._get_session(vsid)

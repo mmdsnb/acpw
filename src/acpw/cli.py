@@ -221,7 +221,9 @@ def _acp(explicit: str | None, home: str | None) -> int:
     backend = _pick_backend(backends, explicit, store.get_setting("last_backend"))
     store.set_setting("last_backend", backend.name)
     log(f"acp start: backend {backend.name}: {' '.join(backend.cmd)}")
-    agent = ProxyAgent(backends, store, backend_name=backend.name, unstable=True)
+    agent = ProxyAgent(
+        backends, store, backend_name=backend.name, unstable=True, explicit_backend=explicit is not None
+    )
 
     async def run() -> None:
         try:
@@ -240,12 +242,17 @@ def _acp(explicit: str | None, home: str | None) -> int:
 
 
 def _http_agent_factory(
-    backends: list[Backend], db_path: Path, backend_name: str, active: set[ProxyAgent]
+    backends: list[Backend],
+    db_path: Path,
+    backend_name: str,
+    active: set[ProxyAgent],
+    *,
+    explicit_backend: bool = False,
 ) -> Any:
     """为每个 HTTP/WebSocket 连接创建独立 ProxyAgent，并把连接关闭绑定到 agent.shutdown() 防止泄漏。"""
 
     def factory(conn: Any) -> Agent:
-        agent = ProxyAgent(backends, Store(db_path), backend_name=backend_name)
+        agent = ProxyAgent(backends, Store(db_path), backend_name=backend_name, explicit_backend=explicit_backend)
         active.add(agent)
         orig_close = conn.close
 
@@ -279,7 +286,9 @@ def _http(args: argparse.Namespace) -> int:
     log(f"http start: backend {backend.name}: {' '.join(backend.cmd)} on {args.host}:{args.port}")
 
     active: set[ProxyAgent] = set()
-    app = create_asgi_app(_http_agent_factory(backends, db, backend.name, active))
+    app = create_asgi_app(
+        _http_agent_factory(backends, db, backend.name, active, explicit_backend=args.backend is not None)
+    )
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
     except KeyboardInterrupt:

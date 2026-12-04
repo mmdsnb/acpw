@@ -687,3 +687,104 @@ def test_e2e_acp_lifecycle_over_stdio(tmp_path: Path) -> None:
             assert listed_after.sessions == []
 
     asyncio.run(run())
+
+
+def test_load_session_restores_session_backend_independent_of_global_last_backend(tmp_path: Path) -> None:
+    """在会话 A 跨后端切换修改全局 last_backend 后，重开会话 B 应恢复 B 自己的后端与模型，除非显式传 --backend。"""
+    home = tmp_path / "home"
+    cfg = tmp_path / "config.toml"
+    save_backends(
+        cfg,
+        [
+            Backend("alpha", [sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2", "--current", "a1"]),
+            Backend("beta", [sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "b1,b2", "--current", "b1"]),
+        ],
+    )
+
+    class _Client:
+        async def session_update(self, session_id: str, update: Any, **kw: Any) -> None:
+            pass
+
+        async def request_permission(self, session_id: str, tool_call: Any, options: Any, **kw: Any) -> Any:
+            return RequestPermissionResponse(outcome=AllowedOutcome(option_id=options[0].option_id))
+
+    def model_value(resp: Any) -> str | None:
+        for opt in resp.config_options or []:
+            if getattr(opt, "category", None) == "model":
+                return str(opt.current_value)
+        return None
+
+    async def run() -> None:
+        env = {"ACPW_HOME": str(home), "ACPW_CONFIG": str(cfg)}
+
+        # 1. 在默认后端 alpha 上建两个会话 s_stay (选 alpha/a2) 和 s_switch
+        async with spawn_agent_process(
+            lambda _c: _Client(),
+            sys.executable,
+            "-m",
+            "acpw",
+            "acp",
+            env=env,
+            transport_kwargs={"stderr": None},
+            use_unstable_protocol=True,
+        ) as (conn, _proc):
+            await conn.initialize(PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="e2e", version="0"))
+            s_stay = (await conn.new_session(cwd=str(tmp_path))).session_id
+            await conn.set_config_option(config_id="model", session_id=s_stay, value="alpha/a2")
+            s_switch = (await conn.new_session(cwd=str(tmp_path))).session_id
+
+        # 2. 在 s_switch 中跨后端切换到 beta/b2（会更新全局 last_backend=beta）
+        async with spawn_agent_process(
+            lambda _c: _Client(),
+            sys.executable,
+            "-m",
+            "acpw",
+            "acp",
+            env=env,
+            transport_kwargs={"stderr": None},
+            use_unstable_protocol=True,
+        ) as (conn, _proc):
+            await conn.initialize(PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="e2e", version="0"))
+            await conn.load_session(cwd=str(tmp_path), session_id=s_switch)
+            switched = await conn.set_config_option(config_id="model", session_id=s_switch, value="beta/b2")
+            assert model_value(switched) == "beta/b2"
+
+        # 3. 模拟 Toad 重开 s_stay（不传 --backend）：即使全局 last_backend=beta，也必须恢复 s_stay 自己的 alpha/a2
+        async with spawn_agent_process(
+            lambda _c: _Client(),
+            sys.executable,
+            "-m",
+            "acpw",
+            "acp",
+            env=env,
+            transport_kwargs={"stderr": None},
+            use_unstable_protocol=True,
+        ) as (conn, _proc):
+            await conn.initialize(PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="e2e", version="0"))
+            loaded = await conn.load_session(cwd=str(tmp_path), session_id=s_stay)
+            assert model_value(loaded) == "alpha/a2"
+
+        # 4. 数据库校验：s_stay 仍归属 alpha，全局 last_backend 保持 beta
+        with Store(home / "acpw.db") as store:
+            assert store.session_backend(s_stay) == "alpha"
+            assert store.session_backend(s_switch) == "beta"
+            assert store.get_setting("last_backend") == "beta"
+
+        # 5. 若显式传 --backend beta，则尊重显式指定，不退回 alpha
+        async with spawn_agent_process(
+            lambda _c: _Client(),
+            sys.executable,
+            "-m",
+            "acpw",
+            "acp",
+            "--backend",
+            "beta",
+            env=env,
+            transport_kwargs={"stderr": None},
+            use_unstable_protocol=True,
+        ) as (conn, _proc):
+            await conn.initialize(PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="e2e", version="0"))
+            loaded_explicit = await conn.load_session(cwd=str(tmp_path), session_id=s_stay)
+            assert model_value(loaded_explicit) == "beta/b1"
+
+    asyncio.run(run())

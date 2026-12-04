@@ -304,6 +304,10 @@ class Store:
         )
         self._db.commit()
 
+    def session_backend(self, vsid: str) -> str | None:
+        row = self._db.execute("SELECT backend FROM activity WHERE vsid = ?", (vsid,)).fetchone()
+        return str(row[0]) if row else None
+
     def activity(self) -> list[tuple[str, str, int, float, str | None]]:
         return [
             (vsid, backend, pid, ts, title)
