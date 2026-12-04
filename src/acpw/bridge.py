@@ -51,6 +51,7 @@ ALLOCATED = re.compile(r"Allocated port (\d+) for remote forward")
 START_TIMEOUT = 20.0
 DEFAULT_APPROVAL_TIMEOUT = 25.0
 ACTIVITY_HEARTBEAT_INTERVAL = 2.0
+HTTP_KEEP_ALIVE_TIMEOUT = 120
 
 BRIDGE_INSTRUCTIONS = (
     "你正运行在与用户隔离的远端环境中，用户的真实项目文件和终端位于用户本机。"
@@ -411,7 +412,7 @@ def _make_asgi_app(
     tokens: dict[str, str | None],
     get_delegate: Any,
 ) -> Starlette:
-    async def mcp_endpoint(request: Request) -> Response:
+    async def _handle_request(request: Request) -> Response:
         token = request.path_params.get("token", "")
         if token not in tokens:
             return JSONResponse({"error": "unauthorized"}, status_code=401)
@@ -455,6 +456,13 @@ def _make_asgi_app(
             return Response(status_code=202, headers={"Mcp-Session-Id": mcp_session})
         payload: Any = responses if isinstance(msg, list) else responses[0]
         return JSONResponse(payload, status_code=200, headers={"Mcp-Session-Id": mcp_session})
+
+    async def mcp_endpoint(request: Request) -> Response:
+        resp = await _handle_request(request)
+        # 经 SSH -R 反向隧道时禁用 HTTP/1.1 Keep-Alive：避免客户端（如 Go net/http）复用已被服务端
+        # 空闲回收的半开连接发 POST（不会自动重试）而触发 "server closed idle connection" / EOF。
+        resp.headers["Connection"] = "close"
+        return resp
 
     return Starlette(routes=[Route("/mcp/{token:str}", mcp_endpoint, methods=["POST", "GET", "DELETE"])])
 
@@ -506,7 +514,13 @@ class _EmbeddedHttpServer:
             def install_signal_handlers(self) -> None:
                 return
 
-        cfg = uvicorn.Config(self._app, lifespan="off", access_log=False, log_level="critical")
+        cfg = uvicorn.Config(
+            self._app,
+            lifespan="off",
+            access_log=False,
+            log_level="critical",
+            timeout_keep_alive=HTTP_KEEP_ALIVE_TIMEOUT,
+        )
         server = _NoSignalServer(cfg)
         task = asyncio.create_task(server.serve(sockets=[sock]))
         while not server.started:

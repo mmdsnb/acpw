@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import http.client
 import json
 import sys
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError
+from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from acp.schema import (
@@ -414,6 +416,46 @@ def test_bridge_fs_read_returns_image_content_for_images(tmp_path: Path, monkeyp
             assert res["isError"] is False
             assert res["content"][0]["type"] == "text"
             assert fake.calls == [("read_text_file", ("acpw-1", str(svg_path), None, None))]
+        finally:
+            await bridge.close()
+
+    asyncio.run(run())
+
+
+def test_bridge_responses_close_http_connection() -> None:
+    """MCP 桥响应显式返回 Connection: close，避免客户端经 SSH 隧道复用服务端已回收的空闲连接。"""
+
+    def send_keep_alive_requests(url: str) -> list[tuple[int, str | None, bool]]:
+        parsed = urlparse(url)
+        conn = http.client.HTTPConnection(parsed.hostname or "127.0.0.1", parsed.port, timeout=5)
+        results: list[tuple[int, str | None, bool]] = []
+        try:
+            for req_id in (1, 2):
+                payload = json.dumps({"jsonrpc": "2.0", "id": req_id, "method": "ping"}).encode()
+                conn.request(
+                    "POST",
+                    parsed.path,
+                    body=payload,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                )
+                resp = conn.getresponse()
+                body = resp.read()
+                assert json.loads(body)["result"] == {}
+                results.append((resp.status, resp.getheader("connection"), resp.will_close))
+        finally:
+            conn.close()
+        return results
+
+    async def run() -> None:
+        bridge = Bridge(BridgeConfig(name="front", host="dummy"))
+        try:
+            url = await bridge.local_url("acpw-1")
+            results = await asyncio.to_thread(send_keep_alive_requests, url)
+            assert len(results) == 2
+            for status, conn_hdr, will_close in results:
+                assert status == 200
+                assert (conn_hdr or "").lower() == "close"
+                assert will_close is True
         finally:
             await bridge.close()
 
