@@ -113,6 +113,7 @@ def main(argv: list[str] | None = None) -> int:
     brm.add_argument("name")
 
     status = sub.add_parser("status", help="show active sessions")
+    status.add_argument("-a", "--all", action="store_true", help="include working directory (cwd)")
     status.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
     clean = sub.add_parser("clean", help="delete exited sessions older than N days")
@@ -152,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args)
     if args.command == "clean":
         return _clean(args)
-    return _status(args.home)
+    return _status(args.home, show_all=args.all)
 
 
 def _db_path(home: str | None) -> Path:
@@ -416,7 +417,7 @@ def _backend(args: argparse.Namespace) -> int:
     return 0
 
 
-def _status(home: str | None) -> int:
+def _status(home: str | None, *, show_all: bool = False) -> int:
     db = _db_path(home)
     with Store(db) as store:
         rows = store.activity()
@@ -424,24 +425,28 @@ def _status(home: str | None) -> int:
             print(f"no active sessions in {db}")
             print("sessions appear here once a client connects through `acpw acp`")
             return 0
-        items: list[tuple[str, str, str, str, str, str]] = []
+        items: list[tuple[str, str, str, str, str, str, str]] = []
         for vsid, backend, pid, ts, title in rows:
             model = store.last_model(vsid, backend) or "-"
             state = "alive" if _alive(pid) else "exited"
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+            cwd = (store.get_cwd(vsid) or "-") if show_all else ""
             label = _preview(title or store.first_user_text(vsid) or "-")
-            items.append((vsid, backend, model, state, stamp, label))
+            items.append((vsid, backend, model, state, stamp, cwd, label))
         w_sess = max(len("session"), *(len(r[0]) for r in items))
         w_back = max(len("backend"), *(len(r[1]) for r in items))
         w_model = max(len("model"), *(len(r[2]) for r in items))
+        w_cwd = max(len("cwd"), *(len(r[5]) for r in items)) if show_all else 0
+        cwd_hdr = f"  {'cwd':<{w_cwd}}" if show_all else ""
         print(
             f"{'session':<{w_sess}}  {'backend':<{w_back}}  {'model':<{w_model}}  "
-            f"{'state':<6}  {'last seen':<19}  title"
+            f"{'state':<6}  {'last seen':<19}{cwd_hdr}  title"
         )
-        for vsid, backend, model, state, stamp, label in items:
+        for vsid, backend, model, state, stamp, cwd, label in items:
+            cwd_col = f"  {cwd:<{w_cwd}}" if show_all else ""
             print(
                 f"{vsid:<{w_sess}}  {backend:<{w_back}}  {model:<{w_model}}  "
-                f"{state:<6}  {stamp:<19}  {label}"
+                f"{state:<6}  {stamp:<19}{cwd_col}  {label}"
             )
     return 0
 
@@ -466,11 +471,23 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
-def _alive(pid: int) -> bool:
+def _alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
+    status = proc_root / str(pid) / "status"
+    if status.is_file():
+        try:
+            for line in status.read_text(errors="replace").splitlines():
+                if line.startswith("State:") and line.split(":", 1)[1].lstrip().startswith("Z"):
+                    return False
+                if line.startswith("Tgid:") and int(line.split(":", 1)[1].strip()) != pid:
+                    return False
+        except OSError:
+            return False
+        except ValueError:
+            pass
     return True

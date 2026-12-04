@@ -64,6 +64,7 @@ acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远�
 
 ```bash
 acpw status                  # 查看会话（含后端、上次使用的模型、状态和标题）
+acpw status -a               # 查看会话并附带工作目录（cwd）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）

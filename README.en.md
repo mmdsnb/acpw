@@ -64,6 +64,7 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 
 ```bash
 acpw status                  # List sessions (backend, last-used model, state, title)
+acpw status -a               # Also show each session's working directory (cwd)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend
 acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)

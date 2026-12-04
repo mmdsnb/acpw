@@ -129,6 +129,12 @@ def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert "exited" in out
     assert "帮我排查超时问题" in out  # 无标题时回退首条用户消息
     assert "Fix login" in out
+    assert "cwd" not in out.splitlines()[0]
+
+    assert cli.main(["status", "-a", "--home", str(tmp_path)]) == 0
+    out_all = capsys.readouterr().out
+    assert "cwd" in out_all.splitlines()[0]
+    assert str(tmp_path) in out_all
 
 
 def test_clean_removes_only_old_exited_sessions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -225,3 +231,22 @@ def test_check_by_backend_name(
     out = capsys.readouterr().out
     assert "echo-agent" in out
     assert "2 models" in out
+
+
+def test_alive_rejects_thread_tid_and_zombie(tmp_path: Path) -> None:
+    """Linux /proc/<pid>/status 中 Tgid != pid（复用为他进程线程 TID）或僵尸态应判为已退出。"""
+    pid = os.getpid()
+    tid_proc = tmp_path / "tid"
+    (tid_proc / str(pid)).mkdir(parents=True)
+    (tid_proc / str(pid) / "status").write_text(f"State:\tS (sleeping)\nTgid:\t{pid + 1}\nPid:\t{pid}\n")
+    assert cli._alive(pid, proc_root=tid_proc) is False
+
+    zombie_proc = tmp_path / "zombie"
+    (zombie_proc / str(pid)).mkdir(parents=True)
+    (zombie_proc / str(pid) / "status").write_text(f"State:\tZ (zombie)\nTgid:\t{pid}\nPid:\t{pid}\n")
+    assert cli._alive(pid, proc_root=zombie_proc) is False
+
+    live_proc = tmp_path / "live"
+    (live_proc / str(pid)).mkdir(parents=True)
+    (live_proc / str(pid) / "status").write_text(f"State:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\n")
+    assert cli._alive(pid, proc_root=live_proc) is True
