@@ -424,12 +424,25 @@ def _status(home: str | None) -> int:
             print(f"no active sessions in {db}")
             print("sessions appear here once a client connects through `acpw acp`")
             return 0
-        print(f"{'session':<12} {'backend':<14} {'state':<6} {'last seen':<20} title")
+        items: list[tuple[str, str, str, str, str, str]] = []
         for vsid, backend, pid, ts, title in rows:
+            model = store.last_model(vsid, backend) or "-"
             state = "alive" if _alive(pid) else "exited"
             stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
             label = _preview(title or store.first_user_text(vsid) or "-")
-            print(f"{vsid:<12} {backend:<14} {state:<6} {stamp:<20} {label}")
+            items.append((vsid, backend, model, state, stamp, label))
+        w_sess = max(len("session"), *(len(r[0]) for r in items))
+        w_back = max(len("backend"), *(len(r[1]) for r in items))
+        w_model = max(len("model"), *(len(r[2]) for r in items))
+        print(
+            f"{'session':<{w_sess}}  {'backend':<{w_back}}  {'model':<{w_model}}  "
+            f"{'state':<6}  {'last seen':<19}  title"
+        )
+        for vsid, backend, model, state, stamp, label in items:
+            print(
+                f"{vsid:<{w_sess}}  {backend:<{w_back}}  {model:<{w_model}}  "
+                f"{state:<6}  {stamp:<19}  {label}"
+            )
     return 0
 
 

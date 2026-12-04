@@ -1,118 +1,143 @@
 # ACPW
 
+[![PyPI](https://img.shields.io/pypi/v/acpw.svg)](https://pypi.org/project/acpw/)
 [![CI](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml/badge.svg)](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-An [Agent Client Protocol](https://agentclientprotocol.com) session-keeping proxy: **switch the actual agent behind the scenes right from the client's model dropdown.**
+**One session. Switch the AI agent behind it anytime.**
 
-- **One session, many backends**: the client sees a single agent and a single session; behind it you can attach opencode, qoder, or any ACP stdio agent.
-- **Picking a model = picking a backend**: ACPW merges every backend's models into one dropdown (`opencode / xxx`, `qoder / yyy`). Selecting a model from another backend switches to it before the next turn, carrying the history over.
-- **Turns don't break mid-way**: when a backend crashes or runs out of quota, the turn ends `cancelled`; the next turn rebuilds the context on a new backend and continues under the same session id.
+ACPW is a session-keeping proxy for the [Agent Client Protocol (ACP)](https://agentclientprotocol.com). It merges multiple ACP agents (OpenCode, Qoder, Antigravity, or any ACP CLI) behind a single endpoint—so switching backends feels just like picking another model, with your conversation context carried over automatically.
 
 [中文](README.md)
 
-## Quick start
+---
 
-Requires Python >= 3.11.
+## Why ACPW?
+
+- **Pick a model, switch the agent**: Every backend's models appear in one unified picker. Choosing a model from another backend hot-swaps the agent and hands off your history seamlessly.
+- **Keep going when quotas hit or agents crash**: Rate-limited or disconnected mid-task? Switch to another backend and continue in the exact same session without starting over.
+- **Run remote agents on local files (`-r`)**: Add `-r` when registering an SSH backend and ACPW securely bridges your local filesystem and shell over an SSH reverse tunnel—no code syncing required.
+- **Built-in proxy YOLO mode**: Even if an agent has no native auto-approve mode, ACPW provides a toggleable proxy-level YOLO mode that restores normal prompts the moment you switch back.
+- **Works in any client via slash commands**: Use `/acpw:model`, `/acpw:mode`, `/acpw:rename`, and `/acpw:status` straight from chat, even in minimal clients without rich toolbars.
+
+---
+
+## 30-Second Quickstart
+
+Requires Python 3.11+.
+
+### 1. Install
 
 ```bash
 uv tool install acpw        # or: pipx install acpw / pip install acpw
-uv tool install git+https://github.com/mmdsnb/acpw   # install from GitHub source (tracks main; needs git)
+```
 
+### 2. Add your backends
+
+Register any ACP-compatible agents installed on your machine:
+
+```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw check opencode acp     # handshake + session/new + model probe; no prompt, no quota spent
 ```
 
-When the backend runs on another machine (e.g. an agent over ssh), add `-r`: ACPW then also bridges
-**this** machine's filesystem and terminal to the remote agent over MCP (both tunnel ports are allocated
-dynamically; the URL only lives in the acpw process memory):
+> Want to verify a backend first? Run `acpw check opencode` (zero prompts sent, zero quota spent).
 
-```bash
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # login shell; ssh host inferred
-```
+### 3. Connect your ACP client
 
-Verify before registering (handshake + session/new + model probe, bridge included; writes no config,
-sends no prompt):
-
-```bash
-acpw check -r ssh user@host "bash -lc 'agy acp'"
-```
-
-Pass the remote command as **one** argv element (double quotes locally, single quotes inside): ssh joins
-arguments with spaces and does not re-quote, so forms like `ssh -lc user@host "agy acp"` fall apart remotely.
-Connection options such as `-p` and `-l` go before the host and are reused by the bridge tunnel.
-
-Register it as an agent in any ACP-capable client:
+Register ACPW as an agent in any ACP client (Zed, Toad, Octop, etc.):
 
 ```json
 { "command": "acpw", "args": ["acp"] }
 ```
 
-The model dropdown then lists models from all backends:
+That's it. Your model picker now shows every backend side by side:
 
-```
-opencode / opencode/DeepSeek V4.1 Flash Free
-opencode / opencode/Flint 40B Free
+```text
+opencode / DeepSeek V4.1 Flash Free
+opencode / Flint 40B Free
 qoder / Qwen3.8-Flash
 qoder / DeepSeek-V4-Pro
 ```
 
-Values are encoded as `backend/model-id` (split on the first `/`). Picking another model of the same backend just changes the model; picking one from another backend switches backends.
+---
 
-For HTTP transport use `acpw http --port 8000` (endpoint `/acp`).
+## Everyday Usage
 
-## How it works
+### Slash Commands
+
+All `/acpw:*` commands are handled locally—they **never enter conversation history, spend zero tokens**, and never shadow your backend's own commands:
+
+| Command | What it does |
+|---|---|
+| `/acpw:status` | Show session ID, title, active backend, model, mode, and cwd |
+| `/acpw:model [index\|backend\|keyword]` | List all models or switch model / hot-swap backend |
+| `/acpw:mode [index\|mode\|yolo]` | List or switch session modes (`/acpw:mode yolo` enables auto-approve) |
+| `/acpw:rename <new title>` | Rename the current session and sync the title to your client |
+
+### Remote Agent with Local Workspace (`-r`)
+
+When an agent lives on a remote host, pass `-r`:
+
+```bash
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"
+acpw check -r agy   # optional: verify handshake + local bridge
+```
+
+ACPW opens a reverse SSH tunnel automatically so the remote agent can safely read/write files and run commands on your local machine.
+
+> Tip: keep the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` or `-l` placed before `host` are reused by the bridge tunnel automatically.
+
+### Handy CLI Commands
+
+```bash
+acpw status                  # List sessions with backend, last-used model, state, and title
+acpw backend list            # Show configured backends
+acpw backend remove qoder    # Remove a backend
+acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)
+acpw clean --days 30         # Delete exited sessions idle for 30+ days
+```
+
+---
+
+## How It Works
 
 ```mermaid
 flowchart LR
-    C["ACP client<br/>one agent · one session<br/>model dropdown = backend/model"]
-    P["acpw"]
+    C["Your ACP Client<br/>one session · unified models"]
+    P["ACPW Proxy<br/>keeps history · hands off context"]
     A["Backend A<br/>opencode acp"]
     B["Backend B<br/>qoder --acp"]
-    C -->|prompt / pick model| P
+    C -->|chat / switch model| P
     P -->|active| A
-    P -.->|switch backend, hand off history| B
+    P -.->|hot-swap + handoff| B
 ```
 
-- The client only sees a virtual session `acpw-N`; real backend sessionIds stay in an internal map.
-- Switching happens only at turn boundaries. If a backend dies mid-turn, that turn returns `cancelled` with a note and the next turn rebuilds; file changes stay in the workspace.
-- Rebuild injects the history as one silent prompt (latest compaction summary + tail, or full history when no compaction), relying on nothing beyond basic session/prompt.
-- Backends registered with `-r` get a `front` MCP server on every session: an in-process HTTP server
-  (`127.0.0.1:0`) plus an `ssh -R 0:127.0.0.1:<port>` reverse tunnel exposing this machine's
-  `fs_read` / `fs_write` / `fs_list` / `shell`. The bridge lives and dies with the acpw process and is
-  re-injected after rebuilds/switches; if the tunnel cannot start it only logs a warning and the session
-  is still created.
-- Messages live in SQLite. `acpw status` lists sessions (title when present); `acpw clean --days 30` removes exited sessions idle for 30+ days.
+- **One virtual session on the surface**: Messages and compaction summaries are persisted locally in SQLite and handed off automatically on switch or rebuild.
+- **Safe boundaries**: Switching only happens between turns. If a backend dies mid-turn, the turn cancels cleanly, workspace edits stay intact, and the next turn rebuilds automatically.
+- **Broad compatibility**: Works with any basic ACP stdio agent—no backend support for `session/load` or `session/resume` needed.
 
-## Support scope
+---
 
-Any ACP stdio agent works: register with `acpw backend add`, verify with `acpw check`. Tested with opencode and qoder.
+<details>
+<summary><strong>Advanced Configuration & Environment Variables</strong></summary>
 
-The only required capabilities are `initialize` / `session/new` / `session/prompt` / `session/update`. Missing extras degrade gracefully:
+| Variable | Purpose | Default |
+|---|---|---|
+| `ACPW_HOME` | Data directory (stores `acpw.db`) | `$XDG_DATA_HOME/acpw` |
+| `ACPW_CONFIG` | Backend config file path | `$XDG_CONFIG_HOME/.acpw/config.toml` |
+| `ACPW_DEBUG` | Set to any non-empty value for debug logs on stderr | Off |
+| `ACPW_REQUEST_TIMEOUT` | Timeout (seconds) for non-prompt backend requests | `120` |
+| `ACPW_STALL_TIMEOUT` | Max backend silence (seconds) during a turn before cancelling | `600` |
+| `ACPW_HANDOFF_MAX_CHARS` | Max characters of history injected on switch/rebuild | `120000` |
+| `ACPW_BRIDGE_RPC_TIMEOUT` | Timeout (seconds) waiting on bridged local client tool calls | `25` |
 
-- no `category=model` option → no merged dropdown, pinned to one backend
-- no `compaction_update` → handoff falls back to full history
-- no `session/delete` → probe sessions may linger (harmless)
+Backend credentials (API keys, etc.) come from your environment—ACPW passes the environment through untouched.
 
-**Not required**: `session/load`, `session/resume`, `session/fork`.
+**Limitations**: A single `acpw` process drives one active backend at a time; switching is user-initiated rather than automatic failover.
 
-Limitations: one proxy process drives one backend at a time (shared by all virtual sessions); no mid-turn migration (that turn `cancelled`, the next continues); no automatic failover — switching is initiated from the client.
-
-## Environment variables
-
-| Variable | Purpose |
-|---|---|
-| `ACPW_HOME` | Data directory, defaults to `$XDG_DATA_HOME/acpw`; SQLite file is `acpw.db` |
-| `ACPW_CONFIG` | Backend config path, defaults to `$XDG_CONFIG_HOME/.acpw/config.toml` |
-| `ACPW_DEBUG` | Enable SDK debug logging on stderr |
-| `ACPW_REQUEST_TIMEOUT` | Timeout in seconds for non-prompt backend requests, default `120`; on timeout the backend is killed |
-| `ACPW_STALL_TIMEOUT` | Tolerated backend silence during a turn, default `600`; on timeout the backend is killed and the turn ends `cancelled` |
-| `ACPW_HANDOFF_MAX_CHARS` | Max characters of handoff text injected on rebuild/switch, default `120000`; the oldest content is truncated |
-| `ACPW_BRIDGE_RPC_TIMEOUT` | Seconds to wait for a bridged tool call to be served by the client's capabilities (including human approval), default `25` |
-
-Backend credentials go through the backend's own environment variables — ACPW passes the environment through untouched.
+</details>
 
 ## License
 

@@ -108,19 +108,24 @@ def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pyte
 
 def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     store = Store(tmp_path / "acpw.db")
-    store.touch("acpw-1", "test", 999999999)
+    store.touch("acpw-1", "plain", 999999999)
     store.add_session("acpw-2", str(tmp_path))
     store.add_message("acpw-2", 1, "user", "帮我排查超时问题")
+    store.set_model_choice("acpw-2", "test", "claude-sonnet-4")
     store.touch("acpw-2", "test", 999999999)
     store.add_session("acpw-3", str(tmp_path))
     store.set_title("acpw-3", "Fix login")
-    store.touch("acpw-3", "test", 999999999)
+    store.cache_models("cached-be", {"option_id": "model", "current": "gemini-2.5-pro", "options": []})
+    store.touch("acpw-3", "cached-be", 999999999)
     store.close()
 
     assert cli.main(["status", "--home", str(tmp_path)]) == 0
     out = capsys.readouterr().out
+    assert "model" in out.splitlines()[0]
     assert "acpw-1" in out
     assert "test" in out
+    assert "claude-sonnet-4" in out  # 显式记录的模型
+    assert "gemini-2.5-pro" in out  # 无显式记录时回退后端缓存默认模型
     assert "exited" in out
     assert "帮我排查超时问题" in out  # 无标题时回退首条用户消息
     assert "Fix login" in out

@@ -1,113 +1,143 @@
 # ACPW
 
+[![PyPI](https://img.shields.io/pypi/v/acpw.svg)](https://pypi.org/project/acpw/)
 [![CI](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml/badge.svg)](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-[Agent Client Protocol](https://agentclientprotocol.com) 会话保持代理：**在客户端的模型下拉里，直接切换背后真正干活的 agent。**
+**一个会话，任意切换背后的 AI Agent。**
 
-- **一个会话，多个后端**：客户端只看到一个 agent、一个会话；背后可挂 opencode、qoder 或任意 ACP stdio agent。
-- **换模型就是换后端**：ACPW 把所有后端的模型合成一个下拉（`opencode / xxx`、`qoder / yyy`），选中另一个后端的模型，就在下一轮开始前切换过去，历史自动交接。
-- **聊到一半不会断**：后端崩溃或额度耗尽时，本轮返回 `cancelled`；下一轮自动在新后端重建上下文继续，会话号始终不变。
+ACPW 是面向 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) 的会话保持代理。它把你常用的多个 ACP Agent（如 OpenCode、Qoder、Antigravity 等）合而为一：在客户端里像切换模型一样，随时无缝切换真正干活的后端，上下文自动接续。
 
 [English](README.en.md)
 
-## 快速使用
+---
 
-需要 Python >= 3.11。
+## 为什么用 ACPW？
+
+- **换模型 = 换 Agent**：把所有后端的模型聚合到一个选择器里。选同后端只切模型，选另一后端直接热切换并自动交接上下文。
+- **额度用完 / 崩溃不断聊**：某个 Agent 限流、超额或异常退出？不用重开新对话，切到下一个后端接着聊，会话 ID 与历史完整保留。
+- **远程 Agent 直连本机（`-r`）**：后端跑在远程服务器上？注册时加一个 `-r`，自动通过 SSH 隧道把本机文件读写与终端能力安全桥接给远端 Agent，无需同步代码。
+- **统一 YOLO 模式**：即使某个后端原生不支持自动放通权限，ACPW 也能在代理层为你提供一键 YOLO 模式，切回即恢复审批。
+- **通用斜杠命令**：不管前端 UI 简不简陋，直接在对话里敲 `/acpw:model`、`/acpw:mode`、`/acpw:rename`、`/acpw:status` 就能完全掌控会话。
+
+---
+
+## 30 秒上手
+
+需要 Python 3.11+。
+
+### 1. 安装
 
 ```bash
-uv tool install acpw        # 或 pipx install acpw / pip install acpw
-uv tool install git+https://github.com/mmdsnb/acpw   # 从 GitHub 源码安装（跟踪 main，需 git）
+uv tool install acpw        # 推荐，也可用 pipx install acpw / pip install acpw
+```
 
+### 2. 添加后端
+
+把你本机已有的 ACP Agent 注册进来：
+
+```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw check opencode acp     # 自检：握手 + 建会话 + 探测模型，不发 prompt、不耗额度
 ```
 
-后端在另一台机器上（如 ssh 远程跑 agent）时加 `-r`，ACPW 会顺便把**本机**的文件系统与终端
-通过 MCP 桥给远程 agent（隧道端口由两端各自随机分配，URL 只存在于 acpw 进程内存中）：
+> 不确定某个命令能不能用？跑一句 `acpw check opencode` 即可自检（不发 prompt、不耗额度）。
 
-```bash
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # 登录 shell；ssh 主机自动推断
-```
+### 3. 接入 ACP 客户端
 
-注册前可以先自检（握手 + 建会话 + 探模型，连桥一起验证；不写配置、不发 prompt）：
-
-```bash
-acpw check -r ssh user@host "bash -lc 'agy acp'"
-```
-
-远端命令要作为**一个** argv 传给 ssh（本地双引号、内部单引号）：ssh 只把参数按空格拼接、不再补引号，
-所以 `ssh -lc user@host "agy acp"` 这类写法到远端会散架；`-p`、`-l` 等连接选项放在 host 之前，会随桥配置复用。
-
-在任意支持 ACP 的客户端里注册为 agent：
+在任意支持 ACP 的客户端（如 Zed、Toad、Octop 等）中将 ACPW 配置为 Agent：
 
 ```json
 { "command": "acpw", "args": ["acp"] }
 ```
 
-模型下拉会同时列出所有后端的模型：
+搞定！打开会话，你就能在模型列表里同时看到所有后端的模型：
 
-```
-opencode / opencode/DeepSeek V4.1 Flash Free
-opencode / opencode/Flint 40B Free
+```text
+opencode / DeepSeek V4.1 Flash Free
+opencode / Flint 40B Free
 qoder / Qwen3.8-Flash
 qoder / DeepSeek-V4-Pro
 ```
 
-值编码为 `后端/模型id`（按第一个 `/` 切分）。选同后端的模型只是换模型；选另一个后端的模型就是换后端。
+---
 
-需要 HTTP 传输时用 `acpw http --port 8000`（端点 `/acp`）。
+## 日常怎么用
 
-## 原理
+### 对话内斜杠命令
+
+所有 `/acpw:*` 命令均在本地执行，**不会写入对话历史、不消耗后端额度**，也不会抢占后端自己的命令：
+
+| 命令 | 作用 |
+|---|---|
+| `/acpw:status` | 查看当前会话 ID、标题、后端、模型、模式与目录 |
+| `/acpw:model [序号\|后端名\|关键词]` | 列出所有后端模型，或一键切换模型 / 跨后端交接 |
+| `/acpw:mode [序号\|模式名\|yolo]` | 查看或切换会话模式（支持 `/acpw:mode yolo` 一键免审批） |
+| `/acpw:rename <新标题>` | 重命名当前会话并同步到前端 |
+
+### 远程 Agent 操作本机代码（`-r`）
+
+如果 Agent 跑在另一台机器上，添加后端时加上 `-r`：
+
+```bash
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"
+acpw check -r agy   # 可选：连同桥接通道一起自检
+```
+
+ACPW 会自动拉起本机到远端的 SSH 反向隧道，让远端 Agent 直接安全地读写你当前机器的项目文件和执行命令。
+
+> 提示：远端命令请整体用引号包成一个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 连接选项写在 `host` 之前会被自动复用。
+
+### 常用命令行
+
+```bash
+acpw status                  # 查看所有会话（含后端、上次使用的模型、状态和标题）
+acpw backend list            # 查看已注册的后端
+acpw backend remove qoder    # 删除后端
+acpw http --port 8000        # 以 Streamable HTTP 方式提供服务（端点 /acp）
+acpw clean --days 30         # 清理 30 天未活跃的已退出会话
+```
+
+---
+
+## 工作原理
 
 ```mermaid
 flowchart LR
-    C["ACP 客户端<br/>一个 agent · 一个会话<br/>模型下拉 = 后端/模型"]
-    P["acpw"]
+    C["你的 ACP 客户端<br/>单一会话 · 聚合模型列表"]
+    P["ACPW 代理<br/>会话保持 · 上下文交接"]
     A["后端 A<br/>opencode acp"]
     B["后端 B<br/>qoder --acp"]
-    C -->|prompt / 选模型| P
-    P -->|当前| A
-    P -.->|换后端，历史交接| B
+    C -->|对话 / 换模型| P
+    P -->|当前活跃| A
+    P -.->|热切换，交接历史| B
 ```
 
-- 客户端只见 `acpw-N` 虚拟会话，后端的真实 sessionId 只在内部映射。
-- 切换只在 turn 边界发生。turn 中途后端死亡：本轮 `cancelled` 并说明，下一轮重建；文件改动留在工作区。
-- 重建时把历史作为一条静默 prompt 注入（有压缩摘要用「摘要 + 之后的消息」，否则全量历史），不依赖 `session/load`、`resume` 等可选能力。
-- 通过 `-r` 注册的远程后端，每建会话都会收到一个 `front` MCP server：它由 acpw 进程内的 HTTP server
-  （`127.0.0.1:0`）+ `ssh -R 0:127.0.0.1:<port>` 反向隧道组成，暴露本机的 `fs_read` / `fs_write` / `fs_list` / `shell`。
-  桥随 acpw 进程启停，重建/切换后自动重新注入；隧道起不来时只告警，会话照常建立。
-- 消息落在 SQLite。`acpw status` 查看会话（有 title 显示 title），`acpw clean --days 30` 清理已退出且 30 天无活动的会话。
+- **客户端永远只面对一个虚拟会话**：历史消息与压缩摘要本地持久化在 SQLite，换后端或重建时自动交接。
+- **只在轮次边界切换**：正在输出时不会中断；若后端中途崩溃，本轮安全取消、文件改动保留，下一轮自动接续。
+- **零门槛兼容**：只要后端支持最基础的 ACP 对话就能接入，不要求后端实现 `session/load`、`resume` 等高级能力。
 
-## 支持范围
+---
 
-任意 ACP stdio agent 都能接：`acpw backend add` 注册，`acpw check` 自检。已实测 opencode、qoder。
+<details>
+<summary><strong>高级配置与环境变量</strong></summary>
 
-必需能力只有 `initialize` / `session/new` / `session/prompt` / `session/update`。加分项缺失时自动降级：
+| 变量 | 说明 | 默认值 |
+|---|---|---|
+| `ACPW_HOME` | 数据目录（SQLite 数据库位于其中的 `acpw.db`） | `$XDG_DATA_HOME/acpw` |
+| `ACPW_CONFIG` | 后端配置文件路径 | `$XDG_CONFIG_HOME/.acpw/config.toml` |
+| `ACPW_DEBUG` | 设为任意非空值时向 stderr 输出调试日志 | 关闭 |
+| `ACPW_REQUEST_TIMEOUT` | 非对话类后端请求超时（秒） | `120` |
+| `ACPW_STALL_TIMEOUT` | 单轮对话内后端静默超时（秒），超时中止本轮 | `600` |
+| `ACPW_HANDOFF_MAX_CHARS` | 切换或重建时注入交接历史的最大字符数 | `120000` |
+| `ACPW_BRIDGE_RPC_TIMEOUT` | 远程桥接工具调用等待客户端响应超时（秒） | `25` |
 
-- 没有 `category=model` 配置项 → 没有聚合下拉，退回固定单后端
-- 没有 `compaction_update` → 交接退化为全量历史
-- 没有 `session/delete` → 探测会话可能残留（无害）
+后端所需的 API Key 等凭据通过后端自身环境变量配置，ACPW 原样透传环境。
 
-**不需要** `session/load`、`session/resume`、`session/fork`。
+**已知限制**：单个 `acpw` 进程同一时刻只运行一个活跃后端；不做自动故障转移，切换由你主动发起。
 
-限制：一个代理进程同一时刻只运行一个后端（所有虚拟会话共享）；turn 中途不迁移，下一轮接续；不做自动 failover，换后端由你在客户端发起。
-
-## 环境变量
-
-| 变量 | 作用 |
-|---|---|
-| `ACPW_HOME` | 数据目录，默认 `$XDG_DATA_HOME/acpw`；SQLite 为 `acpw.db` |
-| `ACPW_CONFIG` | 后端配置文件路径，默认 `$XDG_CONFIG_HOME/.acpw/config.toml` |
-| `ACPW_DEBUG` | 打开 SDK 调试日志（stderr） |
-| `ACPW_REQUEST_TIMEOUT` | 非 prompt 后端请求超时秒数，默认 `120`，超时杀后端 |
-| `ACPW_STALL_TIMEOUT` | turn 内后端静默容忍秒数，默认 `600`，超时杀后端、本轮 `cancelled` |
-| `ACPW_HANDOFF_MAX_CHARS` | 重建/切换时注入的交接文本上限字符数，默认 `120000`，超出截断最旧内容 |
-| `ACPW_BRIDGE_RPC_TIMEOUT` | 桥把工具调用转给客户端能力（含人工审批）的等待秒数，默认 `25` |
-
-后端的 API key 等凭据走后端自身环境变量，ACPW 原样透传环境。
+</details>
 
 ## License
 

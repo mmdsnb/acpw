@@ -221,6 +221,15 @@ class Store:
         row = self._db.execute("SELECT value FROM model_choices WHERE vsid=? AND backend=?", (vsid, backend)).fetchone()
         return row[0] if row else None
 
+    def last_model(self, vsid: str, backend: str) -> str | None:
+        """会话在指定后端上次使用的模型；若无显式记录则回退到该后端的缓存默认模型。"""
+        choice = self.model_choice(vsid, backend)
+        if choice:
+            return choice
+        cached = self.cached_models(backend, ttl=None)
+        current = cached.get("current") if cached else None
+        return str(current) if current else None
+
     def set_model_choice(self, vsid: str, backend: str, value: str) -> None:
         self._db.execute(
             "INSERT OR REPLACE INTO model_choices(vsid, backend, value) VALUES(?,?,?)", (vsid, backend, value)

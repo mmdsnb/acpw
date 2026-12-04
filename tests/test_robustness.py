@@ -28,6 +28,7 @@ from acp.schema import (
     SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
+    SessionInfoUpdate,
     SessionMode,
     SessionModeState,
     SessionSystemPromptCapabilities,
@@ -507,8 +508,8 @@ def test_system_prompt_fallback_for_unsupported_backend_does_not_pollute_store(t
     asyncio.run(run())
 
 
-def test_model_command_advertised_and_merged_with_backend_commands(tmp_path: Path) -> None:
-    """new_session 后推送 /model 声明，且后端发 AvailableCommandsUpdate 时合并并由 ACPW 接管 model。"""
+def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Path) -> None:
+    """new_session 后推送 /acpw:* 声明，且与后端命令合并时保留后端原生 /model。"""
     store = Store(tmp_path / "acpw.db")
     client = _StubClient()
     agent = ProxyAgent([Backend("a", ["echo"])], store)
@@ -523,7 +524,12 @@ def test_model_command_advertised_and_merged_with_backend_commands(tmp_path: Pat
 
         cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
         assert len(cmd_updates) == 1
-        assert [c.name for c in cmd_updates[0].available_commands] == ["model"]
+        assert [c.name for c in cmd_updates[0].available_commands] == [
+            "acpw:status",
+            "acpw:model",
+            "acpw:mode",
+            "acpw:rename",
+        ]
 
         sess = agent._get_session(created.session_id)
         assert sess.bsid is not None
@@ -533,21 +539,30 @@ def test_model_command_advertised_and_merged_with_backend_commands(tmp_path: Pat
                 available_commands=[
                     AvailableCommand(name="model", description="backend native"),
                     AvailableCommand(name="compact", description="compact history"),
+                    AvailableCommand(name="acpw:status", description="duplicate should be replaced"),
                 ]
             ),
         )
         cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
         assert len(cmd_updates) == 2
         merged = cmd_updates[-1].available_commands
-        assert [c.name for c in merged] == ["model", "compact"]
-        assert "切换后端/模型" in merged[0].description
+        assert [c.name for c in merged] == [
+            "acpw:status",
+            "acpw:model",
+            "acpw:mode",
+            "acpw:rename",
+            "model",
+            "compact",
+        ]
+        assert "查看当前会话状态" in merged[0].description
+        assert merged[4].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
 
 
-def test_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
-    """验证 /model 列出与按序号切换、穿透尾部后缀、不污染历史、且不拦截 /models 与自然语言。"""
+def test_acpw_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
+    """验证 /acpw:model 列出与切换、不污染历史、且旧 /model 与自然语言原样放行给后端。"""
     store = Store(tmp_path / "acpw.db")
     client = _StubClient()
     agent = ProxyAgent([Backend("a", ["echo"])], store)
@@ -558,10 +573,12 @@ def test_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
         agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
         created = await agent.new_session(cwd=str(tmp_path))
         vsid = created.session_id
+        # 建会话时即应记录默认模型，供 acpw status 展示
+        assert store.model_choice(vsid, "a") == "provider/m1"
         client.updates.clear()
 
-        # 带客户端附加多行后缀的 /model 仍可列出模型
-        resp = await agent.prompt(vsid, [TextContentBlock(text="/model\n\n当前时间是 2026-12-03")])
+        # 带客户端附加多行后缀的 /acpw:model 仍可列出模型
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:model\n\n当前时间是 2026-12-03")])
         assert resp.stop_reason == "end_turn"
         assert backend_client.prompt_calls == []
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
@@ -570,9 +587,10 @@ def test_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
 
         # 按序号切换同后端模型，推送 ConfigOptionUpdate 且不写入历史
         client.updates.clear()
-        resp = await agent.prompt(vsid, [TextContentBlock(text="/model 2\n\n尾部提示词")])
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:model 2\n\n尾部提示词")])
         assert resp.stop_reason == "end_turn"
         assert backend_client.config_calls[-1] == ("model", "b-1", "provider/m2")
+        assert store.model_choice(vsid, "a") == "provider/m2"
         assert any(isinstance(u, ConfigOptionUpdate) for _, u in client.updates)
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
         assert "已切换到 a/provider/m2" in msg
@@ -580,24 +598,24 @@ def test_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
 
         # 拼错英文模型名 → 拦截并提示未找到
         client.updates.clear()
-        await agent.prompt(vsid, [TextContentBlock(text="/model unknown-xyz")])
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:model unknown-xyz")])
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
         assert "未找到匹配的模型或后端" in msg
         assert backend_client.prompt_calls == []
 
-        # /models 不拦截，中文自然语言提问也不拦截 → 正常放行给后端
-        await agent.prompt(vsid, [TextContentBlock(text="/models")])
-        await agent.prompt(vsid, [TextContentBlock(text="/model 这个命令是怎么实现的？")])
+        # 旧的 /model 不再拦截，自然语言提问也不拦截 → 正常放行给后端
+        await agent.prompt(vsid, [TextContentBlock(text="/model")])
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:model 这个命令是怎么实现的？")])
         assert len(backend_client.prompt_calls) == 2
-        assert backend_client.prompt_calls[0][1] == "/models"
+        assert backend_client.prompt_calls[0][1] == "/model"
         assert "是怎么实现的" in backend_client.prompt_calls[1][1]
         await agent.shutdown()
 
     asyncio.run(run())
 
 
-def test_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> None:
-    """使用真实子进程后端验证 `/model <后端名>` 一键切换后端并交接上下文。"""
+def test_acpw_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> None:
+    """使用真实子进程后端验证 `/acpw:model <后端名>` 一键切换后端并交接上下文。"""
     store = Store(tmp_path / "acpw.db")
     client = _StubClient()
     echo = [sys.executable, str(FIXTURES / "echo_agent.py")]
@@ -612,8 +630,8 @@ def test_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> No
             await agent.prompt(vsid, [TextContentBlock(text="remember-42")])
             client.updates.clear()
 
-            # 只输入后端名 `/model beta` 直接切到 beta 后端
-            resp = await agent.prompt(vsid, [TextContentBlock(text="/model beta")])
+            # 只输入后端名 `/acpw:model beta` 直接切到 beta 后端
+            resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:model beta")])
             assert resp.stop_reason == "end_turn"
             assert agent._name == "beta"
             reply = "".join(u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk))
@@ -621,10 +639,93 @@ def test_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> No
             assert "已切换后端并交接上下文" in reply
             assert any(isinstance(u, ConfigOptionUpdate) for _, u in client.updates)
 
-            # 确认历史未被 `/model beta` 污染
+            # 确认历史未被 `/acpw:model beta` 污染
             assert [r for r in store.history(vsid) if r[0] == "user"] == [("user", "remember-42")]
         finally:
             await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
+    """验证 /acpw:rename、/acpw:mode、/acpw:status 的完整行为且不污染历史。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("agy", ["echo"])], store)
+    agent.on_connect(client)
+
+    agy_modes = SessionModeState(
+        current_mode_id="plan",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="plan", name="Plan"),
+        ],
+    )
+
+    async def run() -> None:
+        backend_client = _StubBackendClient(
+            models=["gemini-2.5-pro", "claude-sonnet-4"],
+            modes=agy_modes,
+            include_mode_config=True,
+        )
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        client.updates.clear()
+
+        # 1. /acpw:rename 无参数 → 提示未设置和用法
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:rename")])
+        assert resp.stop_reason == "end_turn"
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "尚未设置标题" in msg
+
+        # 2. /acpw:rename 带中文标题与多行尾部后缀 → 仅取首行，落库并推送 SessionInfoUpdate
+        client.updates.clear()
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:rename 排查超时问题\n\n尾部附加信息")])
+        assert resp.stop_reason == "end_turn"
+        assert store.get_title(vsid) == "排查超时问题"
+        info_updates = [u for _, u in client.updates if isinstance(u, SessionInfoUpdate)]
+        assert len(info_updates) == 1
+        assert info_updates[0].title == "排查超时问题"
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "已将会话重命名为: 排查超时问题" in msg
+
+        # 3. /acpw:mode 列出模式，再 /acpw:mode yolo 开启代理 YOLO（顺带离开 plan）
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode")])
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "当前模式: plan" in msg
+        assert "bypassPermissions (YOLO)" in msg
+
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode yolo")])
+        assert agent._get_session(vsid).yolo is True
+        assert backend_client.mode_calls[-1] == ("b-1", "default")
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "已切换模式为 bypassPermissions (YOLO)" in msg
+        assert "ACPW 代理自动放通" in msg
+
+        # 4. /acpw:status 展示完整会话信息（含标题、后端、模型、YOLO 模式、目录）
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:status")])
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert f"{vsid} (排查超时问题)" in msg
+        assert "后端: agy" in msg
+        assert "模型: agy/gemini-2.5-pro" in msg
+        assert "模式: bypassPermissions (YOLO) [ACPW 代理放通]" in msg
+        assert f"目录: {tmp_path}" in msg
+
+        # 5. /acpw:mode 1 切回 default，关闭代理 YOLO
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode 1")])
+        assert agent._get_session(vsid).yolo is False
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "已切换模式为 default" in msg
+
+        # 所有 /acpw:* 命令均不入历史、不发给后端 LLM
+        assert backend_client.prompt_calls == []
+        assert store.history(vsid) == []
+        await agent.shutdown()
 
     asyncio.run(run())
 

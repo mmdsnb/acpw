@@ -99,13 +99,33 @@ _NATIVE_YOLO_IDS = {
     "auto_approve",
 }
 
-MODEL_COMMAND = AvailableCommand(
-    name="model",
-    description="查看可用模型或切换后端/模型（用法: /model 或 /model <序号|后端名|后端/模型|关键词>）",
+ACPW_STATUS_COMMAND = AvailableCommand(
+    name="acpw:status",
+    description="查看当前会话状态（会话 ID、标题、后端、模型、模式等）",
+)
+ACPW_MODEL_COMMAND = AvailableCommand(
+    name="acpw:model",
+    description="查看可用模型或切换后端/模型（用法: /acpw:model 或 /acpw:model <序号|后端名|后端/模型|关键词>）",
     input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[index | backend | backend/model]")),
 )
-_MODEL_CMD_RE = re.compile(r"^/model(?:\s+(.*))?$", re.IGNORECASE)
-_MODEL_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
+ACPW_MODE_COMMAND = AvailableCommand(
+    name="acpw:mode",
+    description="查看或切换会话模式（用法: /acpw:mode 或 /acpw:mode <序号|模式名|yolo>）",
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[index | mode | yolo]")),
+)
+ACPW_RENAME_COMMAND = AvailableCommand(
+    name="acpw:rename",
+    description="重命名当前会话标题（用法: /acpw:rename <新标题>）",
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="<new title>")),
+)
+ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
+    ACPW_STATUS_COMMAND,
+    ACPW_MODEL_COMMAND,
+    ACPW_MODE_COMMAND,
+    ACPW_RENAME_COMMAND,
+)
+_ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
+_CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
 
 
 @dataclass(frozen=True)
@@ -115,6 +135,14 @@ class _ModelEntry:
     raw_model: str
     full_value: str
     label: str
+
+
+@dataclass(frozen=True)
+class _ModeEntry:
+    index: int
+    mode_id: str
+    name: str
+    description: str | None = None
 
 
 @dataclass
@@ -265,6 +293,7 @@ class ProxyAgent:
             self._store.touch(vsid, self._name, os.getpid())
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
+            self._record_default_model(vsid, self._name, created.config_options)
         await self._probe_missing(cwd)
         if config_options:
             await self._apply_initial_config_options(vsid, config_options)
@@ -417,7 +446,7 @@ class ProxyAgent:
             raise RequestError(-32000, "该会话上一轮尚未结束")
 
         raw_text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
-        cmd_handled = await self._maybe_handle_model_command(session_id, raw_text)
+        cmd_handled = await self._maybe_handle_acpw_command(session_id, raw_text)
         if cmd_handled:
             return PromptResponse(stop_reason="end_turn")
 
@@ -685,10 +714,10 @@ class ProxyAgent:
                 with contextlib.suppress(BaseException):
                     await req_task
 
-    # ---- /model 斜杠命令 ----
+    # ---- /acpw:* 斜杠命令 ----
 
     def _schedule_commands_update(self, vsid: str) -> None:
-        """在 new_session / load_session 返回后异步声明 /model 命令；若后端已推送则不覆盖。"""
+        """在 new_session / load_session / resume_session 返回后异步声明 /acpw:* 命令；若后端已推送则不覆盖。"""
         if self._client is None or self._closed:
             return
         sess = self._sessions.get(vsid)
@@ -755,7 +784,7 @@ class ProxyAgent:
     def _resolve_model_target(
         self, vsid: str, arg: str, entries: list[_ModelEntry]
     ) -> tuple[_ModelEntry | None, list[_ModelEntry]]:
-        """解析 /model 参数：支持序号、完整值、后端名、纯模型 ID 与不区分大小写子串。"""
+        """解析 /acpw:model 参数：支持序号、完整值、后端名、纯模型 ID 与不区分大小写子串。"""
         q = arg.strip()
         ql = q.lower()
 
@@ -802,15 +831,30 @@ class ProxyAgent:
                 mark = "*" if e.full_value == current else " "
                 suffix = f" ({e.label})" if e.label != e.full_value else ""
                 lines.append(f"{mark} {e.index}. {e.full_value}{suffix}")
-        lines.append("\n切换用法: /model <序号 | 后端名 | 后端/模型 | 关键词>")
+        lines.append("\n切换用法: /acpw:model <序号 | 后端名 | 后端/模型 | 关键词>")
         return "\n".join(lines)
 
-    async def _maybe_handle_model_command(self, session_id: str, text: str) -> bool:
-        parsed = _parse_model_command(text)
+    async def _maybe_handle_acpw_command(self, session_id: str, text: str) -> bool:
+        parsed = _parse_acpw_command(text)
         if parsed is None:
             return False
-        arg = parsed
-        is_token = bool(arg) and bool(_MODEL_ARG_TOKEN_RE.match(arg))
+        cmd, arg = parsed
+        if cmd == "model":
+            return await self._handle_model_command(session_id, arg)
+        if cmd == "mode":
+            return await self._handle_mode_command(session_id, arg)
+        if cmd == "rename":
+            return await self._handle_rename_command(session_id, arg)
+        if cmd == "status":
+            return await self._handle_status_command(session_id, arg)
+        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
+            return False
+        names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
+        await self._notify(session_id, f"未知的 ACPW 命令: /acpw:{cmd}\n可用命令: {names}")
+        return True
+
+    async def _handle_model_command(self, session_id: str, arg: str) -> bool:
+        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
 
         sess = self._get_session(session_id)
         try:
@@ -833,15 +877,15 @@ class ProxyAgent:
 
         target, candidates = self._resolve_model_target(session_id, arg, entries)
         if target is None and not candidates:
-            # 非标识符形式的自然语言（如 "/model 这个命令是怎么实现的？"）且不匹配任何模型时，放行给 LLM
+            # 非标识符形式的自然语言（如 "/acpw:model 这个命令是怎么实现的？"）且不匹配任何模型时，放行给 LLM
             if not is_token:
                 return False
             if not entries:
                 await self._notify(session_id, "当前没有可用的模型列表。")
             elif arg.isdigit():
-                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /model 查看列表。")
+                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:model 查看列表。")
             else:
-                await self._notify(session_id, f"未找到匹配的模型或后端: {arg}\n发送 /model 查看可用列表。")
+                await self._notify(session_id, f"未找到匹配的模型或后端: {arg}\n发送 /acpw:model 查看可用列表。")
             return True
 
         if target is None:
@@ -865,6 +909,206 @@ class ProxyAgent:
                 await self._client.session_update(session_id, ConfigOptionUpdate(config_options=resp.config_options))
         extra = "（已切换后端并交接上下文）" if switched_backend else ""
         await self._notify(session_id, f"已切换到 {target.full_value}{extra}")
+        return True
+
+    def _mode_entries(self, sess: _Session) -> tuple[list[_ModeEntry], str]:
+        mode_opt = _mode_config_option(sess)
+        if sess.native_modes is None and mode_opt is not None:
+            synth_opt = self._synth_mode_option(sess, mode_opt)
+            flat = _flatten_select_options(getattr(synth_opt, "options", None))
+            entries = [
+                _ModeEntry(
+                    index=idx,
+                    mode_id=opt.value,
+                    name=opt.name or opt.value,
+                    description=getattr(opt, "description", None),
+                )
+                for idx, opt in enumerate(flat, start=1)
+            ]
+            current = str(getattr(synth_opt, "current_value", "") or (entries[0].mode_id if entries else ""))
+            return entries, current
+        modes = self._synth_modes(sess)
+        entries = [
+            _ModeEntry(index=idx, mode_id=m.id, name=m.name or m.id, description=m.description)
+            for idx, m in enumerate(modes.available_modes, start=1)
+        ]
+        return entries, modes.current_mode_id
+
+    def _resolve_mode_target(self, arg: str, entries: list[_ModeEntry]) -> tuple[_ModeEntry | None, list[_ModeEntry]]:
+        q = arg.strip()
+        ql = q.lower()
+        if q.isdigit():
+            idx = int(q)
+            if 1 <= idx <= len(entries):
+                return entries[idx - 1], []
+            return None, []
+        for e in entries:
+            if e.mode_id.lower() == ql:
+                return e, []
+        if ql == "yolo":
+            for e in entries:
+                if e.mode_id.lower() in _NATIVE_YOLO_IDS:
+                    return e, []
+        name_exact = [e for e in entries if e.name.lower() == ql]
+        if len(name_exact) == 1:
+            return name_exact[0], []
+        if len(name_exact) > 1:
+            return None, name_exact
+        fuzzy = [e for e in entries if ql in e.mode_id.lower() or ql in e.name.lower()]
+        if len(fuzzy) == 1:
+            return fuzzy[0], []
+        return None, fuzzy
+
+    def _format_mode_list(
+        self, sess: _Session, entries: list[_ModeEntry], current: str, *, header: str | None = None
+    ) -> str:
+        lines: list[str] = []
+        if header:
+            lines.append(header)
+        else:
+            proxy_tag = " [ACPW 代理放通]" if sess.yolo and not _has_native_yolo_session(sess) else ""
+            lines.append(f"当前模式: {current}{proxy_tag}")
+        for e in entries:
+            mark = "*" if e.mode_id == current else " "
+            label = f"{e.mode_id} ({e.name})" if e.name.lower() != e.mode_id.lower() else e.mode_id
+            desc = f" — {e.description}" if e.description else ""
+            lines.append(f"{mark} {e.index}. {label}{desc}")
+        lines.append("\n切换用法: /acpw:mode <序号 | 模式 ID | 名称 | yolo>")
+        return "\n".join(lines)
+
+    async def _handle_mode_command(self, session_id: str, arg: str) -> bool:
+        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
+        sess = self._get_session(session_id)
+        try:
+            await self._ensure_session(session_id)
+        except Exception as exc:
+            if arg and not is_token:
+                return False
+            await self._notify(session_id, f"无法获取模式列表：{exc}")
+            return True
+
+        entries, current = self._mode_entries(sess)
+        if not arg:
+            if not entries:
+                await self._notify(session_id, "当前没有可用的会话模式。")
+            else:
+                await self._notify(session_id, self._format_mode_list(sess, entries, current))
+            return True
+
+        target, candidates = self._resolve_mode_target(arg, entries)
+        if target is None and not candidates:
+            if not is_token:
+                return False
+            if arg.isdigit():
+                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:mode 查看列表。")
+            else:
+                await self._notify(session_id, f"未找到匹配的模式: {arg}\n发送 /acpw:mode 查看可用列表。")
+            return True
+
+        if target is None:
+            header = f"匹配到多个模式（{arg}），请用序号或完整 ID 指定:"
+            await self._notify(session_id, self._format_mode_list(sess, candidates, current, header=header))
+            return True
+
+        label = f"{target.mode_id} ({target.name})" if target.name.lower() != target.mode_id.lower() else target.mode_id
+        if target.mode_id == current:
+            await self._notify(session_id, f"当前已经是 {label}，无需切换。")
+            return True
+
+        try:
+            mode_opt = _mode_config_option(sess)
+            if sess.native_modes is None and mode_opt is not None:
+                resp = await self.set_config_option(mode_opt.id, session_id, target.mode_id)
+                if self._client is not None:
+                    with contextlib.suppress(Exception):
+                        await self._client.session_update(
+                            session_id, ConfigOptionUpdate(config_options=resp.config_options)
+                        )
+            else:
+                await self.set_session_mode(session_id, target.mode_id)
+        except Exception as exc:
+            await self._notify(session_id, f"切换模式为 {label} 失败: {exc}")
+            return True
+
+        extra = "（ACPW 代理自动放通）" if sess.yolo and not _has_native_yolo_session(sess) else ""
+        await self._notify(session_id, f"已切换模式为 {label}{extra}")
+        return True
+
+    async def _handle_rename_command(self, session_id: str, arg: str) -> bool:
+        if not arg:
+            current = self._store.get_title(session_id)
+            head = f"当前标题: {current}" if current else "当前会话尚未设置标题。"
+            await self._notify(session_id, f"{head}\n用法: /acpw:rename <新标题>")
+            return True
+        try:
+            resp = await self.set_session_title(session_id, arg)
+        except Exception as exc:
+            await self._notify(session_id, f"重命名失败: {exc}")
+            return True
+        if self._client is not None and resp.title is not None:
+            with contextlib.suppress(Exception):
+                await self._client.session_update(session_id, SessionInfoUpdate(title=resp.title))
+        await self._notify(session_id, f"已将会话重命名为: {resp.title}")
+        return True
+
+    async def _handle_status_command(self, session_id: str, arg: str) -> bool:
+        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
+            return False
+        sess = self._get_session(session_id)
+        ensure_err: str | None = None
+        try:
+            await self._ensure_session(session_id)
+        except Exception as exc:
+            ensure_err = str(exc)
+
+        title = self._store.get_title(session_id)
+        session_line = f"{session_id} ({title})" if title else session_id
+
+        backend_alive = self._backend is not None and self._backend.alive
+        if ensure_err:
+            bstate = f"异常 ({ensure_err})"
+        elif backend_alive and sess.bsid is not None and not sess.needs_rebuild:
+            bstate = "运行中"
+        elif sess.needs_rebuild:
+            bstate = "待重建"
+        else:
+            bstate = "未连接"
+        backend_cfg = self._backends.get(self._name)
+        bridge_note = (
+            f"，桥接: {backend_cfg.bridge.name} -> {backend_cfg.bridge.host}"
+            if backend_cfg is not None and backend_cfg.bridge is not None
+            else ""
+        )
+
+        agg = self._aggregate(session_id)
+        if agg is not None and agg.current_value:
+            model_text = agg.current_value
+        else:
+            raw_choice = self._store.last_model(session_id, self._name)
+            model_text = join_model(self._name, raw_choice) if raw_choice else "未知"
+
+        entries, current_mode = self._mode_entries(sess)
+        mode_match = next((e for e in entries if e.mode_id == current_mode), None)
+        if mode_match is not None and mode_match.name.lower() != mode_match.mode_id.lower():
+            mode_text = f"{mode_match.mode_id} ({mode_match.name})"
+        else:
+            mode_text = current_mode or "default"
+        if sess.yolo and not _has_native_yolo_session(sess):
+            mode_text += " [ACPW 代理放通]"
+
+        turns = max(sess.turn, self._store.last_turn(session_id))
+        compacted = self._store.latest_completed(session_id) is not None
+        turns_text = f"{turns}（含历史压缩摘要）" if compacted else str(turns)
+
+        lines = [
+            f"会话: {session_line}",
+            f"后端: {self._name}（{bstate}{bridge_note}）",
+            f"模型: {model_text}",
+            f"模式: {mode_text}",
+            f"轮次: {turns_text}",
+            f"目录: {sess.cwd}",
+        ]
+        await self._notify(session_id, "\n".join(lines))
         return True
 
     # ---- 模式与代理层 YOLO ----
@@ -1191,6 +1435,7 @@ class ProxyAgent:
             sess.needs_rebuild = False
             self._seed_catalog(self._name, created.config_options)
             await self._apply_choice(vsid, created.session_id)
+            self._record_default_model(vsid, self._name, created.config_options)
             await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
             await self._inject_handoff(vsid, created.session_id)
 
@@ -1257,6 +1502,14 @@ class ProxyAgent:
         data = dump_model(model_option(native))
         if data is not None:
             self._store.cache_models(name, data)
+
+    def _record_default_model(self, vsid: str, backend_name: str, native: Any) -> None:
+        """首次建会话或重建无显式选择时记下后端实际默认模型，便于 acpw status 与 /acpw:status 准确展示。"""
+        if self._store.model_choice(vsid, backend_name) is not None:
+            return
+        chosen = model_option(native)
+        if chosen is not None and chosen.current_value:
+            self._store.set_model_choice(vsid, backend_name, chosen.current_value)
 
     async def _probe_missing(self, cwd: str) -> None:
         now = time.monotonic()
@@ -1521,16 +1774,20 @@ def _mode_config_option(sess: _Session | None) -> Any | None:
     return None
 
 
-def _select_option_values(options: Any) -> set[str]:
-    values: set[str] = set()
+def _flatten_select_options(options: Any) -> list[Any]:
+    out: list[Any] = []
     for item in options or []:
         value = getattr(item, "value", None)
         if isinstance(value, str):
-            values.add(value)
+            out.append(item)
         sub = getattr(item, "options", None)
         if sub:
-            values.update(_select_option_values(sub))
-    return values
+            out.extend(_flatten_select_options(sub))
+    return out
+
+
+def _select_option_values(options: Any) -> set[str]:
+    return {item.value for item in _flatten_select_options(options)}
 
 
 def _has_native_yolo(modes: SessionModeState | None) -> bool:
@@ -1592,20 +1849,21 @@ def _pick_allow_option(options: Any) -> Any:
 
 
 def _synth_commands(commands: list[AvailableCommand] | None) -> list[AvailableCommand]:
-    rest = [c for c in (commands or []) if c.name != MODEL_COMMAND.name]
-    return [MODEL_COMMAND, *rest]
+    owned = {c.name for c in ACPW_COMMANDS}
+    rest = [c for c in (commands or []) if c.name not in owned]
+    return [*ACPW_COMMANDS, *rest]
 
 
-def _parse_model_command(text: str) -> str | None:
+def _parse_acpw_command(text: str) -> tuple[str, str] | None:
     """只看首行，既能穿透客户端追加在尾部的上下文后缀，又保留参数文本给后续匹配判断。"""
     stripped = text.lstrip()
     if not stripped:
         return None
     first_line = stripped.splitlines()[0].strip()
-    m = _MODEL_CMD_RE.match(first_line)
+    m = _ACPW_CMD_RE.match(first_line)
     if not m:
         return None
-    return (m.group(1) or "").strip()
+    return m.group(1).lower(), (m.group(2) or "").strip()
 
 
 def _prompt_text(blocks: list[Any]) -> str:
