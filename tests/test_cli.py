@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from acpw import cli
-from acpw.config import BridgeConfig, load_backends
+from acpw.config import Backend, BridgeConfig, build_backend_env, load_backends, normalize_proxy
 from acpw.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -250,3 +250,113 @@ def test_alive_rejects_thread_tid_and_zombie(tmp_path: Path) -> None:
     (live_proc / str(pid)).mkdir(parents=True)
     (live_proc / str(pid) / "status").write_text(f"State:\tS (sleeping)\nTgid:\t{pid}\nPid:\t{pid}\n")
     assert cli._alive(pid, proc_root=live_proc) is True
+
+
+def test_normalize_proxy_and_build_backend_env() -> None:
+    assert normalize_proxy("7890") == "http://127.0.0.1:7890"
+    assert normalize_proxy(":7890") == "http://127.0.0.1:7890"
+    assert normalize_proxy("localhost:7890") == "http://localhost:7890"
+    assert normalize_proxy("http://localhost:7890/") == "http://localhost:7890"
+    assert normalize_proxy("socks5://127.0.0.1:7891") == "socks5://127.0.0.1:7891"
+    for bad in ("", "0", "70000", "ftp://127.0.0.1:21", "http://bad host:7890"):
+        with pytest.raises(ValueError):
+            normalize_proxy(bad)
+
+    backend = Backend(
+        name="agy",
+        cmd=["agy", "acp"],
+        proxy="http://localhost:7890",
+        env={"HTTPS_PROXY": "http://override:8080", "CUSTOM_KEY": "secret"},
+    )
+    env = build_backend_env(
+        backend,
+        extra_env={"EXTRA": "1"},
+        base={"PATH": "/bin", "NO_PROXY": "10.0.0.0/8,localhost"},
+    )
+    assert env["HTTP_PROXY"] == "http://localhost:7890"
+    assert env["http_proxy"] == "http://localhost:7890"
+    assert env["ALL_PROXY"] == "http://localhost:7890"
+    assert env["HTTPS_PROXY"] == "http://override:8080"  # 显式 env 优先级高于 proxy 展开
+    assert env["NO_PROXY"] == "10.0.0.0/8,localhost,127.0.0.1,::1"
+    assert env["no_proxy"] == env["NO_PROXY"]
+    assert env["CUSTOM_KEY"] == "secret"
+    assert env["EXTRA"] == "1"
+
+    cleared = build_backend_env(backend, clear_proxy=True, base={"HTTPS_PROXY": "http://shell:1", "KEEP": "yes"})
+    assert "HTTPS_PROXY" not in cleared
+    assert "HTTP_PROXY" not in cleared
+    assert cleared["KEEP"] == "yes"
+
+
+def test_backend_add_proxy_and_env_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    assert cli.main(["backend", "add", "-x", "7890", "-e", "FOO=bar", "-e", "BAZ=a=b", "agy", "agy", "acp"]) == 0
+    saved_note = capsys.readouterr().out
+    assert "proxy http://127.0.0.1:7890" in saved_note
+    assert "env FOO, BAZ" in saved_note
+
+    [backend] = load_backends(cfg)
+    assert backend.proxy == "http://127.0.0.1:7890"
+    assert backend.env == {"FOO": "bar", "BAZ": "a=b"}
+
+    assert cli.main(["backend", "list"]) == 0
+    out = capsys.readouterr().out
+    assert "proxy: http://127.0.0.1:7890" in out
+    assert "env: FOO=bar, BAZ=a=b" in out
+
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "-e", "INVALID", "agy", "agy", "acp"])
+
+
+def test_check_passes_proxy_and_env_to_subprocess(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    # 包装 echo_agent，顺便把子进程真实看到的环境变量写到文件供断言
+    dump_file = tmp_path / "seen_env.txt"
+    wrapper = tmp_path / "wrap_agent.py"
+    wrapper.write_text(
+        "import json, os, runpy, sys\n"
+        f"open({str(dump_file)!r}, 'w').write(json.dumps({{k: os.environ.get(k) for k in "
+        "('HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'CUSTOM_VAR')}))\n"
+        f"sys.argv = [{str(FIXTURES / 'echo_agent.py')!r}, *sys.argv[1:]]\n"
+        f"runpy.run_path({str(FIXTURES / 'echo_agent.py')!r}, run_name='__main__')\n"
+    )
+
+    rc = cli.main(
+        ["backend", "add", "-x", "localhost:7890", "-e", "CUSTOM_VAR=hello", "wrap", sys.executable, str(wrapper)]
+    )
+    assert rc == 0
+    capsys.readouterr()
+
+    assert cli.main(["check", "wrap"]) == 0
+    out = capsys.readouterr().out
+    assert "✓ proxy: http://localhost:7890" in out
+    assert "✓ env: CUSTOM_VAR" in out
+    import json
+
+    seen = json.loads(dump_file.read_text())
+    assert seen == {
+        "HTTPS_PROXY": "http://localhost:7890",
+        "HTTP_PROXY": "http://localhost:7890",
+        "NO_PROXY": "127.0.0.1,localhost,::1",
+        "CUSTOM_VAR": "hello",
+    }
+
+    # --no-proxy 同时剥离配置和继承的代理变量
+    monkeypatch.setenv("HTTPS_PROXY", "http://inherited:9999")
+    assert cli.main(["check", "--no-proxy", "-e", "CUSTOM_VAR=override", "wrap"]) == 0
+    out_np = capsys.readouterr().out
+    assert "proxy: disabled (--no-proxy)" in out_np
+    seen_np = json.loads(dump_file.read_text())
+    assert seen_np["HTTPS_PROXY"] is None
+    assert seen_np["HTTP_PROXY"] is None
+    assert seen_np["CUSTOM_VAR"] == "override"

@@ -1019,3 +1019,72 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_backend_proxy_and_env_isolated_per_backend_and_probe(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """不同后端的 proxy/env 互相隔离，同时传给主代理与 probe_models。"""
+    from acpw.models import probe_models
+
+    store = Store(tmp_path / "acpw.db")
+    store.cache_models("a", {"option_id": "model", "current": "m1", "options": [{"value": "m1", "name": "M1"}]})
+    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+
+    be_a = Backend("a", ["a"], proxy="http://127.0.0.1:7890", env={"TAG": "A"})
+    be_b = Backend("b", ["b"], env={"TAG": "B"})
+    agent = ProxyAgent([be_a, be_b], store, backend_name="a")
+    bc_a = _StubBackendClient(models=["m1"])
+    bc_b = _StubBackendClient(models=["b1"])
+
+    seen_procs: list[tuple[list[str], dict[str, str] | None]] = []
+
+    class _EnvProc(_StubBackendProc):
+        def __init__(self, cmd: list[str], proxy: ProxyAgent) -> None:
+            super().__init__(bc_b if cmd == ["b"] else bc_a)
+            self._cmd = cmd
+            self.env: dict[str, str] | None = None
+
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            seen_procs.append((self._cmd, self.env))
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", _EnvProc)
+    monkeypatch.delenv("HTTPS_PROXY", raising=False)
+    monkeypatch.delenv("HTTP_PROXY", raising=False)
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        await agent.set_config_option("model", created.session_id, "b/b1")
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+    assert len(seen_procs) == 2
+    cmd_a, env_a = seen_procs[0]
+    cmd_b, env_b = seen_procs[1]
+    assert cmd_a == ["a"] and env_a is not None
+    assert env_a["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert env_a["TAG"] == "A"
+    assert cmd_b == ["b"] and env_b is not None
+    assert "HTTPS_PROXY" not in env_b
+    assert env_b["TAG"] == "B"
+
+    probe_envs: list[dict[str, str]] = []
+
+    class _FakeCtx:
+        def __init__(self, **kw: Any) -> None:
+            probe_envs.append(kw["env"])
+
+        async def __aenter__(self) -> tuple[Any, Any]:
+            return bc_a, None
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    monkeypatch.setattr("acpw.models.spawn_agent_process", lambda *_a, **kw: _FakeCtx(**kw))
+    asyncio.run(probe_models(be_a, str(tmp_path)))
+    assert probe_envs[0]["HTTPS_PROXY"] == "http://127.0.0.1:7890"
+    assert probe_envs[0]["TAG"] == "A"

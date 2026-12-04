@@ -67,7 +67,7 @@ from acp.schema import (
 
 from acpw import __version__
 from acpw.bridge import AcpBridgeDelegate, BridgePool
-from acpw.config import Backend
+from acpw.config import Backend, build_backend_env
 from acpw.errors import BackendGone
 from acpw.log import log
 from acpw.models import dump_model, join_model, model_option, probe_models, release_session, split_model
@@ -1365,7 +1365,9 @@ class ProxyAgent:
         self._b2v.clear()
         self._suppressed_bsids.clear()
         self._pending_commands.clear()
-        self._backend = BackendProcess(self._cmd, self)
+        proc = BackendProcess(self._cmd, self)
+        proc.env = build_backend_env(self._backends[self._name])
+        self._backend = proc
         try:
             init = await asyncio.wait_for(self._backend.start(self._init_kwargs or {}), timeout=self._request_timeout)
         except TimeoutError as exc:
@@ -1675,6 +1677,7 @@ class ProxyAgent:
             sess = self._get_session(vsid)
             log(f"switch {vsid}: {self._name} -> {target_name} (model {raw_model})")
             new = BackendProcess(target.cmd, self)
+            new.env = build_backend_env(target)
             temp_bsid: str | None = None
             try:
                 await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)

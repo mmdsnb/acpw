@@ -30,7 +30,9 @@ uv tool install git+https://github.com/mmdsnb/acpw   # install from GitHub sourc
 ```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [Experimental] remote backend: bridges local fs/shell
+acpw backend add -x http://localhost:7890 agy agy acp           # set proxy for this backend only (`-x 7890` works too)
+acpw backend add -e KEY=VAL opencode opencode acp              # inject extra env vars (repeatable `-e`)
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"     # [Experimental] remote backend: bridges local fs/shell
 ```
 
 > `-r` is **experimental** and intended only when an agent cannot run locally (if you only need network proxying, run the agent locally with `HTTPS_PROXY` instead). Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically. Under `-r`, client-injected `stdio` MCP servers and the agent's built-in tools still run on the remote host.
@@ -38,7 +40,8 @@ acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [Experimental] re
 ### 2. Check (optional)
 
 ```bash
-acpw check opencode                                  # verify a configured backend
+acpw check opencode                                  # verify a configured backend (inherits its proxy/env)
+acpw check -x 7890 agy acp                           # probe a raw command with a proxy
 acpw check -r agy                                    # verify a remote backend + local bridge
 acpw check -r ssh user@host "bash -lc 'agy acp'"     # test a remote command before adding it
 ```

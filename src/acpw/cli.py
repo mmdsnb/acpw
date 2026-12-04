@@ -16,7 +16,16 @@ from acp.interfaces import Agent
 from acpw import __version__
 from acpw.bridge import Bridge
 from acpw.check import check_command
-from acpw.config import Backend, BridgeConfig, config_path, load_backends, save_backends
+from acpw.config import (
+    Backend,
+    BridgeConfig,
+    build_backend_env,
+    config_path,
+    load_backends,
+    normalize_proxy,
+    parse_env_item,
+    save_backends,
+)
 from acpw.log import log
 from acpw.proxy import ProxyAgent
 from acpw.store import Store, default_home
@@ -44,6 +53,11 @@ examples:
   acpw backend add opencode opencode acp
   acpw backend add qoder qoder --acp
   acpw backend add "opencode acp"            # derive the name from the executable
+  acpw backend add -x http://localhost:7890 agy agy acp
+                                             # set HTTP/SOCKS proxy just for this backend
+                                             # (shorthand like `-x 7890` also works)
+  acpw backend add -e DEBUG=1 opencode opencode acp
+                                             # set extra env vars (repeatable)
   acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"
                                              # remote backend: remote command as ONE argv
                                              # (ssh does not re-quote); also bridges this
@@ -52,9 +66,12 @@ examples:
 
 CHECK_EXAMPLES = """\
 examples:
-  acpw check opencode                        # a configured backend, by name
+  acpw check opencode                        # a configured backend, by name (uses its proxy/env)
   acpw check opencode acp                    # a raw command, args passed through as-is
   acpw check qoder --acp                     # backend flags pass through untouched
+  acpw check -x http://localhost:7890 agy acp
+                                             # probe with an HTTP/SOCKS proxy (or `-x 7890`)
+  acpw check --no-proxy agy                  # ignore configured and inherited proxy vars
   acpw check --cwd /repo qoder --acp         # check options must come before the command
   acpw check -r agy                          # remote backend: also verify the fs/shell bridge
   acpw check -r ssh user@host "bash -lc 'agy acp'"
@@ -103,6 +120,21 @@ def main(argv: list[str] | None = None) -> int:
         "through an ssh -R MCP tunnel (host inferred from `ssh HOST ...`)",
     )
     badd.add_argument(
+        "-x",
+        "--proxy",
+        default=None,
+        metavar="URL",
+        help="HTTP/SOCKS proxy URL for this backend (e.g. http://localhost:7890 or 7890)",
+    )
+    badd.add_argument(
+        "-e",
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="extra environment variable for this backend (repeatable)",
+    )
+    badd.add_argument(
         "rest",
         nargs=argparse.REMAINDER,
         metavar="NAME [COMMAND [ARGS...]]",
@@ -133,14 +165,35 @@ def main(argv: list[str] | None = None) -> int:
         help="also start the fs/shell bridge and pass it to session/new "
         "(uses the backend's configured bridge, or infers it from `ssh ...`)",
     )
+    proxy_grp = check.add_mutually_exclusive_group()
+    proxy_grp.add_argument(
+        "-x",
+        "--proxy",
+        default=None,
+        metavar="URL",
+        help="HTTP/SOCKS proxy URL for the probe (overrides configured proxy)",
+    )
+    proxy_grp.add_argument(
+        "--no-proxy",
+        action="store_true",
+        help="ignore configured and inherited proxy variables for this probe",
+    )
+    check.add_argument(
+        "-e",
+        "--env",
+        action="append",
+        default=[],
+        metavar="KEY=VAL",
+        help="extra environment variable for the probe (repeatable)",
+    )
+    check.add_argument("--cwd", default=".", help="working directory for the probe session (default: current dir)")
     check.add_argument(
         "target",
         nargs=argparse.REMAINDER,
         metavar="TARGET",
         help="configured backend name, or a launch command with arguments; "
-        "check's own options (--cwd) must come before it",
+        "check's own options (-r, -x, --no-proxy, -e, --cwd) must come before it",
     )
-    check.add_argument("--cwd", default=".", help="working directory for the probe session (default: current dir)")
 
     args = parser.parse_args(argv)
     if args.command == "acp":
@@ -296,24 +349,49 @@ def _ssh_conn(cmd: list[str]) -> tuple[str, list[str]] | None:
     return None
 
 
-def _resolve_target(tokens: list[str]) -> list[str]:
+def _parse_proxy(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    try:
+        return normalize_proxy(raw)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+
+
+def _parse_env_list(items: list[str]) -> dict[str, str]:
+    parsed: dict[str, str] = {}
+    for item in items:
+        try:
+            key, val = parse_env_item(item)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from exc
+        parsed[key] = val
+    return parsed
+
+
+def _find_backend(tokens: list[str]) -> Backend | None:
     if len(tokens) == 1:
         token = tokens[0]
         for backend in load_backends(config_path()):
             if backend.name == token:
-                return backend.cmd
-        cmd = shlex.split(token)
+                return backend
+    return None
+
+
+def _resolve_cmd(tokens: list[str], configured: Backend | None) -> list[str]:
+    if configured is not None:
+        return configured.cmd
+    if len(tokens) == 1:
+        cmd = shlex.split(tokens[0])
         if not cmd:
             raise SystemExit("backend command is empty")
         return cmd
     return tokens
 
 
-def _check_bridge(tokens: list[str], cmd: list[str]) -> Bridge:
-    if len(tokens) == 1:
-        for backend in load_backends(config_path()):
-            if backend.name == tokens[0] and backend.bridge is not None:
-                return Bridge(backend.bridge)
+def _check_bridge(configured: Backend | None, cmd: list[str]) -> Bridge:
+    if configured is not None and configured.bridge is not None:
+        return Bridge(configured.bridge)
     conn = _ssh_conn(cmd)
     if conn is None:
         raise SystemExit(
@@ -330,9 +408,20 @@ def _check(args: argparse.Namespace) -> int:
         tokens = tokens[1:]
     if not tokens:
         raise SystemExit("usage: acpw check TARGET [ARGS...]")
-    cmd = _resolve_target(tokens)
-    bridge = _check_bridge(tokens, cmd) if args.remote else None
-    report = asyncio.run(check_command(cmd, cwd=args.cwd, bridge=bridge))
+    configured = _find_backend(tokens)
+    cmd = _resolve_cmd(tokens, configured)
+    bridge = _check_bridge(configured, cmd) if args.remote else None
+    proxy = None if args.no_proxy else (_parse_proxy(args.proxy) or (configured.proxy if configured else None))
+    extra_env = _parse_env_list(args.env)
+    env = build_backend_env(configured, proxy=proxy, extra_env=extra_env, clear_proxy=args.no_proxy)
+    report = asyncio.run(check_command(cmd, cwd=args.cwd, bridge=bridge, env=env))
+    if proxy:
+        print(f"✓ proxy: {proxy}")
+    elif args.no_proxy:
+        print("- proxy: disabled (--no-proxy)")
+    env_keys = list({**(configured.env if configured else {}), **extra_env})
+    if env_keys:
+        print(f"✓ env: {', '.join(env_keys)}")
     if report.agent:
         print(f"✓ handshake: {report.agent}, protocol v{report.protocol_version}")
     if report.session_id:
@@ -380,6 +469,11 @@ def _backend(args: argparse.Namespace) -> int:
         for b in backends:
             mark = "  (last used)" if b.name == last else ""
             print(f"{b.name:<{width}}  {' '.join(b.cmd)}{mark}")
+            if b.proxy:
+                print(f"{'':<{width}}  proxy: {b.proxy}")
+            if b.env:
+                pairs = ", ".join(f"{k}={v}" for k, v in b.env.items())
+                print(f"{'':<{width}}  env: {pairs}")
             if b.bridge is not None:
                 print(f"{'':<{width}}  bridge: MCP {b.bridge.name} -> {b.bridge.host} (this machine's fs/shell)")
         return 0
@@ -387,6 +481,8 @@ def _backend(args: argparse.Namespace) -> int:
         name, cmd = _parse_backend_args(args.rest)
         if "/" in name:
             raise SystemExit('backend name must not contain "/" (it separates backend and model)')
+        proxy = _parse_proxy(args.proxy)
+        env = _parse_env_list(args.env)
         bridge = None
         if args.remote:
             conn = _ssh_conn(cmd)
@@ -397,7 +493,7 @@ def _backend(args: argparse.Namespace) -> int:
                 )
             host, options = conn
             bridge = BridgeConfig(name="front", host=host, options=options)
-        entry = Backend(name, cmd, bridge)
+        entry = Backend(name, cmd, bridge=bridge, proxy=proxy, env=env)
         for i, b in enumerate(backends):
             if b.name == name:
                 backends[i] = entry
@@ -405,8 +501,15 @@ def _backend(args: argparse.Namespace) -> int:
         else:
             backends.append(entry)
         save_backends(path, backends)
-        note = f" (bridge {bridge.name} -> {bridge.host})" if bridge is not None else ""
-        print(f"saved backend {name} -> {path}{note}")
+        notes: list[str] = []
+        if bridge is not None:
+            notes.append(f"bridge {bridge.name} -> {bridge.host}")
+        if proxy:
+            notes.append(f"proxy {proxy}")
+        if env:
+            notes.append(f"env {', '.join(env)}")
+        suffix = f" ({', '.join(notes)})" if notes else ""
+        print(f"saved backend {name} -> {path}{suffix}")
         return 0
     # remove
     kept = [b for b in backends if b.name != args.name]

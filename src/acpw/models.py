@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from typing import Any, cast
 
 from acp import PROTOCOL_VERSION, spawn_agent_process
@@ -9,7 +8,7 @@ from acp.interfaces import Client
 from acp.schema import ClientCapabilities, Implementation
 
 from acpw import __version__
-from acpw.config import Backend
+from acpw.config import Backend, build_backend_env
 from acpw.log import log
 
 MODEL_SEP = "/"
@@ -78,7 +77,7 @@ async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dic
         async with spawn_agent_process(
             lambda _c: cast(Client, SilentClient()),
             *backend.cmd,
-            env=dict(os.environ),
+            env=build_backend_env(backend),
             transport_kwargs={"stderr": None},
         ) as (conn, _proc):
             await conn.initialize(

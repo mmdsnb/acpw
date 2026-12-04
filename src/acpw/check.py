@@ -32,7 +32,9 @@ class CheckReport:
     kind: str = "ok"  # ok | not_found | timeout | protocol | other
 
 
-async def check_command(cmd: list[str], cwd: str = ".", bridge: Bridge | None = None) -> CheckReport:
+async def check_command(
+    cmd: list[str], cwd: str = ".", bridge: Bridge | None = None, *, env: dict[str, str] | None = None
+) -> CheckReport:
     """握手 + 新建会话 + 模型目录探测，不发 prompt，不耗后端额度。
 
     传入 bridge 时同时把本机 fs/shell 的 MCP 条目放进 session/new，验证桥端到端可用。
@@ -53,7 +55,7 @@ async def check_command(cmd: list[str], cwd: str = ".", bridge: Bridge | None = 
         async with spawn_agent_process(
             lambda _c: cast(Client, client),
             *cmd,
-            env=dict(os.environ),
+            env=env if env is not None else dict(os.environ),
             transport_kwargs={"stderr": None},
         ) as (conn, _proc):
             init = await conn.initialize(

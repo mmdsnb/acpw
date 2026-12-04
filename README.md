@@ -30,7 +30,9 @@ uv tool install git+https://github.com/mmdsnb/acpw   # 从 GitHub 源码安装�
 ```bash
 acpw backend add opencode opencode acp
 acpw backend add qoder qoder --acp
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [实验性] 远程后端：桥接本机文件与终端
+acpw backend add -x http://localhost:7890 agy agy acp           # 单独给该后端配代理（支持简写 `-x 7890`）
+acpw backend add -e KEY=VAL opencode opencode acp              # 单独注入环境变量（可多次传入 `-e`）
+acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"     # [实验性] 远程后端：桥接本机文件与终端
 ```
 
 > `-r` 为**实验性特性**，仅建议在 Agent 无法在本机运行时使用（如只需网络代理，优先在本机运行 Agent 并配 `HTTPS_PROXY`）。远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。`-r` 下客户端注入的 `stdio` MCP 与 Agent 原生工具仍运行在远端。
@@ -38,7 +40,8 @@ acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"   # [实验性] 远�
 ### 2. 自检（可选）
 
 ```bash
-acpw check opencode                                  # 检查已注册后端
+acpw check opencode                                  # 检查已注册后端（自动继承其代理与环境变量）
+acpw check -x 7890 agy acp                           # 临时指定代理测试命令
 acpw check -r agy                                    # 检查远程后端及本机桥接
 acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远程命令
 ```

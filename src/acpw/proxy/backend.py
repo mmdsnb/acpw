@@ -38,6 +38,7 @@ class BackendProcess:
         self.proc: Any = None
         self.init_response: InitializeResponse | None = None
         self.last_activity = time.monotonic()
+        self.env: dict[str, str] | None = None
 
     def touch(self) -> None:
         self.last_activity = time.monotonic()
@@ -59,7 +60,7 @@ class BackendProcess:
             spawn_agent_process(
                 lambda _c: cast(Client, BackendClient(self._proxy, self)),
                 *self._cmd,
-                env=dict(os.environ),
+                env=self.env if self.env is not None else dict(os.environ),
                 use_unstable_protocol=self._proxy._unstable,
             )
         )
