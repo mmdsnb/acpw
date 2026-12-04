@@ -183,6 +183,7 @@ def test_handoff_does_not_duplicate_current_prompt(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_model_picker_survives_cache_ttl_expiry(tmp_path: Path) -> None:
     """缓存超过 600s TTL 后，聚合模型下拉仍保持可用，不会突然消失。"""
     store = Store(tmp_path / "acpw.db")
@@ -243,6 +244,7 @@ def test_session_params_preserved_on_rebuild(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_assistant_chunks_buffered_into_single_row(tmp_path: Path) -> None:
     """流式输出在内存中缓冲，turn 结束时合并为单条 DB 记录而非每 chunk 一次事务。"""
     store = Store(tmp_path / "acpw.db")
@@ -263,6 +265,7 @@ def test_assistant_chunks_buffered_into_single_row(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_assistant_tool_call_inserts_paragraph_break(tmp_path: Path) -> None:
@@ -289,6 +292,7 @@ def test_assistant_tool_call_inserts_paragraph_break(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_prompt_preserves_image_placeholder_in_store(tmp_path: Path) -> None:
     """包含图片等非文本块的用户消息落库时保留简短占位，避免纯图片存为空串或丢失语义。"""
     store = Store(tmp_path / "acpw.db")
@@ -313,6 +317,7 @@ def test_prompt_preserves_image_placeholder_in_store(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_switch_blocked_when_other_session_busy(tmp_path: Path) -> None:
     """多会话共享同一后端进程时，任意会话正在运行都禁止切换后端。"""
     store = Store(tmp_path / "acpw.db")
@@ -333,6 +338,7 @@ def test_switch_blocked_when_other_session_busy(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_handoff_truncates_oversized_history(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -394,6 +400,7 @@ def test_initialize_advertises_system_prompt_capability(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_system_prompt_routed_to_antigravity_meta_and_merges_bridge_hint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -430,6 +437,7 @@ def test_system_prompt_routed_to_antigravity_meta_and_merges_bridge_hint(
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_system_prompt_standard_backend_receives_merged_system_prompt(
@@ -473,6 +481,7 @@ def test_system_prompt_standard_backend_receives_merged_system_prompt(
     asyncio.run(run())
 
 
+
 def test_system_prompt_fallback_for_unsupported_backend_does_not_pollute_store(tmp_path: Path) -> None:
     """不支持任何 system_prompt 声明的后端：不在 new_session 传参，在首轮 prompt 兜底注入且不污染 DB。"""
     store = Store(tmp_path / "acpw.db")
@@ -509,6 +518,7 @@ def test_system_prompt_fallback_for_unsupported_backend_does_not_pollute_store(t
     asyncio.run(run())
 
 
+
 def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Path) -> None:
     """new_session 后推送 /acpw:* 声明，且与后端命令合并时保留后端原生 /model。"""
     store = Store(tmp_path / "acpw.db")
@@ -530,6 +540,7 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:model",
             "acpw:mode",
             "acpw:rename",
+            "acpw:retry",
         ]
 
         sess = agent._get_session(created.session_id)
@@ -552,14 +563,16 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:model",
             "acpw:mode",
             "acpw:rename",
+            "acpw:retry",
             "model",
             "compact",
         ]
         assert "查看当前会话状态" in merged[0].description
-        assert merged[4].description == "backend native"
+        assert merged[5].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_acpw_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
@@ -616,6 +629,7 @@ def test_acpw_model_command_list_switch_and_passthrough(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_acpw_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) -> None:
     """使用真实子进程后端验证 `/acpw:model <后端名>` 一键切换后端并交接上下文。"""
     store = Store(tmp_path / "acpw.db")
@@ -647,6 +661,7 @@ def test_acpw_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) 
             await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
@@ -733,6 +748,7 @@ def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+
 def test_load_session_returns_modes_with_yolo(tmp_path: Path) -> None:
     """new_session 与 load_session 均返回 modes（含代理层 YOLO），且 config_options[category=mode] 保持同步。"""
     store = Store(tmp_path / "acpw.db")
@@ -767,6 +783,7 @@ def test_load_session_returns_modes_with_yolo(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_proxy_yolo_auto_approves_with_allow_once_and_restores_on_switch_back(tmp_path: Path) -> None:
@@ -820,6 +837,7 @@ def test_proxy_yolo_auto_approves_with_allow_once_and_restores_on_switch_back(tm
     asyncio.run(run())
 
 
+
 def test_proxy_yolo_leaves_plan_mode_before_enabling(tmp_path: Path) -> None:
     """后端正处于 plan 只读模式时切到 YOLO，先将后端切回 default 再开启自动放通。"""
     store = Store(tmp_path / "acpw.db")
@@ -846,6 +864,7 @@ def test_proxy_yolo_leaves_plan_mode_before_enabling(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
@@ -876,6 +895,7 @@ def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_probe_missing_runs_when_monotonic_clock_is_small(tmp_path: Path, monkeypatch: Any) -> None:
@@ -953,10 +973,11 @@ def test_load_session_preserves_backend_commands_during_suppressed_restore(
         cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
         assert len(cmd_updates) == 1
         names = [c.name for c in cmd_updates[0].available_commands]
-        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "compact"]
+        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "acpw:retry", "compact"]
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
@@ -1014,11 +1035,13 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
             "acpw:model",
             "acpw:mode",
             "acpw:rename",
+            "acpw:retry",
             "new_cmd",
         ]
         await agent.shutdown()
 
     asyncio.run(run())
+
 
 
 def test_backend_proxy_and_env_isolated_per_backend_and_probe(
@@ -1062,6 +1085,7 @@ def test_backend_proxy_and_env_isolated_per_backend_and_probe(
 
     asyncio.run(run())
 
+
     assert len(seen_procs) == 2
     cmd_a, env_a = seen_procs[0]
     cmd_b, env_b = seen_procs[1]
@@ -1088,3 +1112,210 @@ def test_backend_proxy_and_env_isolated_per_backend_and_probe(
     asyncio.run(probe_models(be_a, str(tmp_path)))
     assert probe_envs[0]["HTTPS_PROXY"] == "http://127.0.0.1:7890"
     assert probe_envs[0]["TAG"] == "A"
+
+
+def test_close_turn_forwards_interrupt_reason(tmp_path: Path) -> None:
+    """_close_turn 向客户端透传真实中断原因（静默超时 / 请求超时 / 断连退出）。"""
+    from acpw.proxy.agent import _format_interrupt_notice
+
+    stall = _format_interrupt_notice("backend silent for 600s")
+    assert "600s" in stall and "ACPW_STALL_TIMEOUT" in stall
+
+    req = _format_interrupt_notice("backend request timeout 120s")
+    assert "120s" in req and "超时" in req
+
+    eof = _format_interrupt_notice("EOFError")
+    assert "EOFError" in eof and "本轮已取消" in eof
+
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["a"])], store)
+    agent.on_connect(client)
+
+    async def run() -> None:
+        sess = agent._get_session("acpw-1", cwd=str(tmp_path))
+        store.add_session("acpw-1", str(tmp_path))
+        await agent._close_turn(sess, 1, "backend silent for 600s")
+
+    asyncio.run(run())
+    assert len(client.updates) == 1
+    _vsid, chunk = client.updates[0]
+    assert "600s" in chunk.content.text
+    assert "ACPW_STALL_TIMEOUT" in chunk.content.text
+
+
+def test_acpw_retry_command(tmp_path: Path, monkeypatch: Any) -> None:
+    """验证 /acpw:retry：空会话拒绝、失败轮与完成轮回退重建并重跑、压缩边界拒绝、自然语言放行。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    agent = ProxyAgent([Backend("a", ["a"])], store)
+    agent.on_connect(client)
+
+    class _RetryBackendClient(_StubBackendClient):
+        def __init__(self, proxy: ProxyAgent) -> None:
+            super().__init__()
+            self._proxy = proxy
+            self.calls = 0
+            self.prompts: list[tuple[str, list[Any]]] = []
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            self.calls += 1
+            text = "".join(getattr(b, "text", "") for b in prompt)
+            self.prompts.append((session_id, prompt))
+            # 交接注入不拦截
+            if "你正在接续一个被中断或切换后端的会话" in text:
+                return PromptResponse(stop_reason="end_turn")
+            # 第 2 次用户调用模拟断连
+            if text == "第二句长提示" and self.calls == 2:
+                raise ConnectionError("stream lost")
+            await self._proxy.forward_update(
+                session_id,
+                AgentMessageChunk(content=TextContentBlock(text=f"回复({self.calls}): {text}")),
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+    bc = _RetryBackendClient(agent)
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda _cmd, _p: _Proc(bc))
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        # 1. 无历史消息时提示无法重试
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:retry")])
+        assert "还没有可重试" in client.updates[-1][1].content.text
+
+        # 2. 第一轮正常完成，第二轮模拟中断
+        await agent.prompt(vsid, [TextContentBlock(text="第一句")])
+        r2 = await agent.prompt(vsid, [TextContentBlock(text="第二句长提示")])
+        assert r2.stop_reason == "cancelled"
+
+        # 3. 发起 /acpw:retry（带 Toad 尾部上下文也应识别为无参命令）：
+        #    应删掉失败的第二轮、新建后端会话只注入第一轮、再重发 "第二句长提示"
+        client.updates.clear()
+        r_retry = await agent.prompt(vsid, [TextContentBlock(text="/acpw:retry\n\n[context]")])
+        assert r_retry.stop_reason == "end_turn"
+        texts = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)]
+        assert any("正在重试上一轮" in t for t in texts)
+        assert any("回复(" in t and "第二句长提示" in t for t in texts)
+        # 检查历史：只有 2 轮，无重复的 "第二句长提示"
+        hist = store.history(vsid)
+        assert [r for r, _ in hist] == ["user", "assistant", "user", "assistant"]
+        assert [t for r, t in hist if r == "user"] == ["第一句", "第二句长提示"]
+        # 重建的交接文本只含第一轮，不含失败轮
+        handoff_prompts = [p[0].text for _, p in bc.prompts if "你正在接续" in p[0].text]
+        assert handoff_prompts and "第一句" in handoff_prompts[-1] and "第二句长提示" not in handoff_prompts[-1]
+
+        # 4. 对已完成的最后一轮也可再次 /acpw:retry 重生成
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:retry")])
+        hist2 = store.history(vsid)
+        assert [t for r, t in hist2 if r == "user"] == ["第一句", "第二句长提示"]
+
+        # 5. 自然语言提问带参数放行给后端 LLM
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:retry 是什么意思")])
+        assert store.history(vsid)[-2][1] == "/acpw:retry 是什么意思"
+
+        # 6. 已被 completed 压缩覆盖的轮次拒绝回退
+        store.apply_compaction(vsid, "c1", status="completed", summary="已压缩")
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:retry")])
+        assert "压缩摘要覆盖" in client.updates[-1][1].content.text
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_load_session_replays_summary_plus_recent_turns(tmp_path: Path, monkeypatch: Any) -> None:
+    """长会话 load_session 默认只回放最新 completed 压缩摘要 + 最近 N 轮，设 ACPW_LOAD_MAX_TURNS=0 可全量回放。"""
+    from acp.schema import (
+        ClientCapabilities,
+        ClientSessionCapabilities,
+        CompactionCapabilities,
+        SessionUpdateCompactionUpdate,
+        UserMessageChunk,
+    )
+
+    db = tmp_path / "acpw.db"
+    store = Store(db)
+    vsid = store.claim_vsid(str(tmp_path))
+    for i in range(1, 13):
+        store.add_message(vsid, i, "user", f"u{i}")
+        store.add_message(vsid, i, "assistant", f"a{i}")
+        if i == 2:
+            store.apply_compaction(vsid, "c1", status="completed", summary="更早摘要")
+        if i == 5:
+            store.apply_compaction(vsid, "c2", status="completed", summary="最新摘要")
+    store.close()
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda _c, _p: _Proc(_StubBackendClient()))
+
+    # 1) 不支持 compaction 的客户端（如 Toad）：收到省略提示 + 最新摘要文本 + 最近 3 轮（u10..u12）
+    monkeypatch.setenv("ACPW_LOAD_MAX_TURNS", "3")
+    store1 = Store(db)
+    client1 = _StubClient()
+    agent1 = ProxyAgent([Backend("a", ["a"])], store1)
+    agent1.on_connect(client1)
+
+    async def run1() -> None:
+        await agent1.initialize(PROTOCOL_VERSION)
+        await agent1.load_session(cwd=str(tmp_path), session_id=vsid)
+        await agent1.shutdown()
+
+    asyncio.run(run1())
+    users1 = [u.content.text for _, u in client1.updates if isinstance(u, UserMessageChunk)]
+    agents1 = [u.content.text for _, u in client1.updates if isinstance(u, AgentMessageChunk)]
+    assert users1 == ["u10", "u11", "u12"]
+    assert "已省略更早的 9 轮历史" in agents1[0]
+    assert "【历史压缩摘要】\n最新摘要" in agents1[1]
+    assert "更早摘要" not in "".join(agents1)
+    assert agents1[2:] == ["a10", "a11", "a12"]
+
+    # 2) 支持 compaction 的客户端：收到省略提示 + SessionUpdateCompactionUpdate(c2) + 最近 3 轮
+    store2 = Store(db)
+    client2 = _StubClient()
+    agent2 = ProxyAgent([Backend("a", ["a"])], store2)
+    agent2.on_connect(client2)
+
+    async def run2() -> None:
+        await agent2.initialize(
+            PROTOCOL_VERSION,
+            client_capabilities=ClientCapabilities(
+                session=ClientSessionCapabilities(compaction=CompactionCapabilities())
+            ),
+        )
+        await agent2.load_session(cwd=str(tmp_path), session_id=vsid)
+        await agent2.shutdown()
+
+    asyncio.run(run2())
+    comps2 = [u for _, u in client2.updates if isinstance(u, SessionUpdateCompactionUpdate)]
+    assert len(comps2) == 1 and comps2[0].compaction_id == "c2"
+    assert [u.content.text for _, u in client2.updates if isinstance(u, UserMessageChunk)] == ["u10", "u11", "u12"]
+
+    # 3) ACPW_LOAD_MAX_TURNS=0 全量回放
+    monkeypatch.setenv("ACPW_LOAD_MAX_TURNS", "0")
+    store3 = Store(db)
+    client3 = _StubClient()
+    agent3 = ProxyAgent([Backend("a", ["a"])], store3)
+    agent3.on_connect(client3)
+
+    async def run3() -> None:
+        await agent3.initialize(PROTOCOL_VERSION)
+        await agent3.load_session(cwd=str(tmp_path), session_id=vsid)
+        await agent3.shutdown()
+
+    asyncio.run(run3())
+    assert len([u for _, u in client3.updates if isinstance(u, UserMessageChunk)]) == 12
+    assert not any("已省略更早的" in u.content.text for _, u in client3.updates if isinstance(u, AgentMessageChunk))

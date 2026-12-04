@@ -62,6 +62,7 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 | `/acpw:model [index\|backend\|keyword]` | List models, switch model, or hot-swap backend |
 | `/acpw:mode [index\|mode\|yolo]` | List or switch modes (`/acpw:mode yolo` enables auto-approve) |
 | `/acpw:rename <new title>` | Rename the current session and sync the title to the client |
+| `/acpw:retry` | Roll back the last turn in context and resend the last user message |
 
 ## CLI
 
@@ -102,6 +103,7 @@ flowchart LR
 | `ACPW_REQUEST_TIMEOUT` | Timeout (seconds) for non-prompt backend requests | `120` |
 | `ACPW_STALL_TIMEOUT` | Max backend silence (seconds) during a turn | `600` |
 | `ACPW_HANDOFF_MAX_CHARS` | Max characters of history injected on handoff | `120000` |
+| `ACPW_LOAD_MAX_TURNS` | Recent turns replayed to client on `session/load` (`0` for all) | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | Timeout (seconds) for bridged local tool calls | `25` |
 
 Backend API keys and environment variables are passed through untouched. One `acpw` process runs one active backend at a time; switching is user-initiated.

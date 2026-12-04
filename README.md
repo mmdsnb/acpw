@@ -62,6 +62,7 @@ acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远�
 | `/acpw:model [序号\|后端名\|关键词]` | 查看所有模型，或切换模型 / 跨后端交接 |
 | `/acpw:mode [序号\|模式名\|yolo]` | 查看或切换模式（`/acpw:mode yolo` 一键免审批） |
 | `/acpw:rename <新标题>` | 重命名当前会话并同步到前端 |
+| `/acpw:retry` | 回退上一轮对话上下文并重发最后一条用户消息 |
 
 ## 常用 CLI
 
@@ -102,6 +103,7 @@ flowchart LR
 | `ACPW_REQUEST_TIMEOUT` | 非对话类后端请求超时（秒） | `120` |
 | `ACPW_STALL_TIMEOUT` | 单轮对话后端静默超时（秒） | `600` |
 | `ACPW_HANDOFF_MAX_CHARS` | 交接历史最大字符数 | `120000` |
+| `ACPW_LOAD_MAX_TURNS` | `session/load` 向前端回放的最近轮数（`0` 为全量） | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | 远程桥接工具调用超时（秒） | `25` |
 
 后端所需 API Key 等凭据走各自环境变量，ACPW 原样透传。单个 `acpw` 进程同一时刻运行一个活跃后端，切换由用户主动发起。

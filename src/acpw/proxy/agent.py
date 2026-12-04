@@ -119,11 +119,16 @@ ACPW_RENAME_COMMAND = AvailableCommand(
     description="重命名当前会话标题（用法: /acpw:rename <新标题>）",
     input=AvailableCommandInput(root=UnstructuredCommandInput(hint="<new title>")),
 )
+ACPW_RETRY_COMMAND = AvailableCommand(
+    name="acpw:retry",
+    description="回退上一轮并重发最后一条用户消息（用法: /acpw:retry）",
+)
 ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_STATUS_COMMAND,
     ACPW_MODEL_COMMAND,
     ACPW_MODE_COMMAND,
     ACPW_RENAME_COMMAND,
+    ACPW_RETRY_COMMAND,
 )
 _ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
 _CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
@@ -193,6 +198,7 @@ class ProxyAgent:
         self._request_timeout = float(os.environ.get("ACPW_REQUEST_TIMEOUT", "120"))
         self._stall_timeout = float(os.environ.get("ACPW_STALL_TIMEOUT", "600"))
         self._handoff_max_chars = int(os.environ.get("ACPW_HANDOFF_MAX_CHARS", "120000"))
+        self._load_max_turns = int(os.environ.get("ACPW_LOAD_MAX_TURNS", "10"))
         self._probe_failed: dict[str, float] = {}
         self._bridges = BridgePool()
         self._backend_lock = asyncio.Lock()
@@ -350,7 +356,20 @@ class ProxyAgent:
             config_options=config_options,
         )
         if self._client is not None:
-            for kind, payload in self._store.timeline(session_id):
+            items, omitted = self._store.replay_window(session_id, self._load_max_turns)
+            if omitted > 0:
+                await self._client.session_update(
+                    session_id,
+                    AgentMessageChunk(
+                        content=TextContentBlock(
+                            text=(
+                                f"*[已省略更早的 {omitted} 轮历史以加速加载；后端上下文仍完整保留。"
+                                "设置 `ACPW_LOAD_MAX_TURNS=0` 可全量回放]*"
+                            )
+                        )
+                    ),
+                )
+            for kind, payload in items:
                 if kind == "message":
                     role, text = payload
                     chunk = (
@@ -359,14 +378,20 @@ class ProxyAgent:
                         else AgentMessageChunk(content=TextContentBlock(text=text))
                     )
                     await self._client.session_update(session_id, chunk)
-                elif self._client_compaction:
+                else:
                     cid, status, summary = payload
-                    update = SessionUpdateCompactionUpdate(
-                        compaction_id=cid,
-                        status=status,
-                        summary=[TextContentBlock(text=summary)] if summary else None,
-                    )
-                    await self._client.session_update(session_id, update)
+                    if self._client_compaction:
+                        update = SessionUpdateCompactionUpdate(
+                            compaction_id=cid,
+                            status=status,
+                            summary=[TextContentBlock(text=summary)] if summary else None,
+                        )
+                        await self._client.session_update(session_id, update)
+                    elif omitted > 0 and status == "completed" and summary:
+                        await self._client.session_update(
+                            session_id,
+                            AgentMessageChunk(content=TextContentBlock(text=f"【历史压缩摘要】\n{summary}")),
+                        )
             title = self._store.get_title(session_id)
             if title is not None:
                 await self._client.session_update(session_id, SessionInfoUpdate(title=title))
@@ -448,19 +473,29 @@ class ProxyAgent:
             raise RequestError(-32000, "该会话上一轮尚未结束")
 
         raw_text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
-        cmd_handled = await self._maybe_handle_acpw_command(session_id, raw_text)
-        if cmd_handled:
+        is_retry = False
+        parsed = _parse_acpw_command(raw_text)
+        if parsed is not None and parsed[0] == "retry":
+            retry_res = await self._prepare_retry(session_id, parsed[1])
+            if retry_res == "handled":
+                return PromptResponse(stop_reason="end_turn")
+            if retry_res != "passthrough":
+                prompt = retry_res
+                is_retry = True
+        elif await self._maybe_handle_acpw_command(session_id, raw_text):
             return PromptResponse(stop_reason="end_turn")
 
         stored_text = _prompt_text(prompt)
         turn = max(sess.turn, self._store.last_turn(session_id)) + 1
         sess.turn = turn
         sess.busy = True
+        saved = False
         try:
             try:
                 # 先确保会话已建立（必要时交接此前历史），再把本轮消息落库，避免当前指令在交接中被重复注入
                 await self._ensure_session(session_id)
                 self._store.add_message(session_id, turn, "user", stored_text)
+                saved = True
                 self._store.touch(session_id, self._name, os.getpid())
                 backend = self._require_backend()
                 assert sess.bsid is not None
@@ -473,6 +508,9 @@ class ProxyAgent:
                     sess.pending_system_prompt = None
                 resp = await self._prompt_with_watchdog(backend, sess.bsid, outgoing_prompt, kw)
             except BackendGone as exc:
+                if is_retry and not saved:
+                    # 重试在重建阶段就断连时保留待重发消息，避免下次 /acpw:retry 误退到更早轮次
+                    self._store.add_message(session_id, turn, "user", stored_text)
                 self._flush_assistant(sess)
                 await self._close_turn(sess, turn, str(exc))
                 return PromptResponse(stop_reason="cancelled")
@@ -1138,6 +1176,35 @@ class ProxyAgent:
         await self._notify(session_id, "\n".join(lines))
         return True
 
+    async def _prepare_retry(
+        self, session_id: str, arg: str
+    ) -> list[Any] | Literal["handled", "passthrough"]:
+        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
+            return "passthrough"
+        if arg:
+            await self._notify(session_id, "用法: `/acpw:retry`（无需参数，回退上一轮并重发最后一条用户消息）")
+            return "handled"
+        sess = self._get_session(session_id)
+        try:
+            rolled = self._store.rollback_last_user_turn(session_id)
+        except ValueError as exc:
+            await self._notify(session_id, str(exc))
+            return "handled"
+        if rolled is None:
+            await self._notify(session_id, "当前会话还没有可重试的用户消息。")
+            return "handled"
+        retry_text, _rolled_turn = rolled
+        sess.turn = self._store.last_turn(session_id)
+        sess.assistant_buf.clear()
+        sess.pending_break = False
+        await self._reset_remote_session(sess, delete_remote=False)
+        sess.needs_rebuild = True
+        preview = " ".join(retry_text.split())
+        if len(preview) > 60:
+            preview = preview[:59] + "…"
+        await self._notify(session_id, f"正在重试上一轮：`{preview}`\n\n")
+        return [TextContentBlock(text=retry_text)]
+
     # ---- 模式与代理层 YOLO ----
 
     def _synth_modes(self, sess: _Session) -> SessionModeState:
@@ -1284,11 +1351,7 @@ class ProxyAgent:
                 task.cancel()
         sess.perm_tasks.clear()
 
-    async def _teardown_session(self, session_id: str, *, delete_remote: bool) -> None:
-        sess = self._sessions.pop(session_id, None)
-        self._bridges.revoke_session(session_id)
-        if sess is None:
-            return
+    async def _reset_remote_session(self, sess: _Session, *, delete_remote: bool) -> None:
         self._cancel_perm_tasks(sess)
         self._flush_assistant(sess)
         bsid = sess.bsid
@@ -1311,6 +1374,13 @@ class ProxyAgent:
                 await asyncio.wait_for(backend.client.close_session(bsid), timeout=5)
         except Exception as exc:
             log(f"remote {'delete' if delete_remote else 'close'} {bsid} failed: {exc!r}")
+
+    async def _teardown_session(self, session_id: str, *, delete_remote: bool) -> None:
+        sess = self._sessions.pop(session_id, None)
+        self._bridges.revoke_session(session_id)
+        if sess is None:
+            return
+        await self._reset_remote_session(sess, delete_remote=delete_remote)
 
     # ---- 内部 ----
 
@@ -1732,9 +1802,7 @@ class ProxyAgent:
             self._b2v.pop(sess.bsid, None)
             sess.bsid = None
         self._store.record_turn(sess.vsid, turn, "cancelled")
-        await self._notify(
-            sess.vsid, "后端已中断（可能是额度耗尽或进程退出），本轮已取消。文件改动已保留，重新发送即可。"
-        )
+        await self._notify(sess.vsid, _format_interrupt_notice(reason))
 
     async def _notify(self, vsid: str, text: str) -> None:
         try:
@@ -2035,3 +2103,18 @@ def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int) -> str:
     marker = "...[更早的对话已截断]...\n"
     keep = max(0, max_chars - len(marker))
     return marker + full[-keep:] if keep else marker.rstrip()
+
+
+def _format_interrupt_notice(reason: str) -> str:
+    detail = reason.strip()
+    if detail.startswith("backend silent for "):
+        duration = detail.removeprefix("backend silent for ")
+        return (
+            f"\n\n后端已静默超过 {duration}，ACPW 看门狗已主动中断并重置后端"
+            "（常见原因：上游模型响应卡死，或长命令输出被缓冲无进展；可通过 ACPW_STALL_TIMEOUT 调大阈值）。"
+            "文件改动已保留，重新发送即可。"
+        )
+    if "timeout" in detail.lower():
+        return f"\n\n后端请求超时（{detail}），本轮已取消。文件改动已保留，重新发送即可。"
+    suffix = f"（{detail}，可能是进程退出、断连或额度耗尽）" if detail else "（可能是额度耗尽或进程退出）"
+    return f"\n\n后端已中断{suffix}，本轮已取消。文件改动已保留，重新发送即可。"

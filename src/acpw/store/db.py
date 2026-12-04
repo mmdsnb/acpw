@@ -127,6 +127,24 @@ class Store:
         )
         self._db.commit()
 
+    def rollback_last_user_turn(self, vsid: str) -> tuple[str, int] | None:
+        """回退最后一个用户轮次：返回 (text, turn) 并删除该轮次起的所有消息/轮次。"""
+        row = self._db.execute(
+            "SELECT id, turn, text FROM messages WHERE vsid=? AND role='user' ORDER BY id DESC LIMIT 1",
+            (vsid,),
+        ).fetchone()
+        if row is None:
+            return None
+        msg_id, turn, text = int(row[0]), int(row[1]), str(row[2])
+        completed = self.latest_completed(vsid)
+        if completed is not None and msg_id <= completed[1]:
+            raise ValueError("上一轮已被历史压缩摘要覆盖，无法回退重试。")
+        self._db.execute("DELETE FROM messages WHERE vsid=? AND turn >= ?", (vsid, turn))
+        self._db.execute("DELETE FROM turns WHERE vsid=? AND turn >= ?", (vsid, turn))
+        self._db.execute("DELETE FROM compactions WHERE vsid=? AND anchor >= ?", (vsid, msg_id))
+        self._db.commit()
+        return text, turn
+
     def history(self, vsid: str, after_id: int = 0) -> list[tuple[str, str]]:
         rows = self._db.execute(
             "SELECT role, text FROM messages WHERE vsid = ? AND id > ? ORDER BY id", (vsid, after_id)
@@ -189,6 +207,50 @@ class Store:
             items.append(((anchor, 1, rowid), "compaction", (cid, status, summary)))
         items.sort(key=lambda x: x[0])
         return [(kind, payload) for _, kind, payload in items]
+
+    def replay_window(self, vsid: str, max_turns: int = 10) -> tuple[list[tuple[str, Any]], int]:
+        """返回前端回放的时间线窗口与被省略的早期轮次数：(items, omitted_turns)。"""
+        if max_turns <= 0:
+            return self.timeline(vsid), 0
+
+        turn_rows = self._db.execute(
+            "SELECT DISTINCT turn FROM messages WHERE vsid=? AND role IN ('user', 'assistant') ORDER BY turn",
+            (vsid,),
+        ).fetchall()
+        turns = [int(r[0]) for r in turn_rows]
+        if len(turns) <= max_turns:
+            return self.timeline(vsid), 0
+
+        cutoff_turn = turns[-max_turns]
+        omitted_turns = len(turns) - max_turns
+        cutoff_row = self._db.execute(
+            "SELECT MIN(id) FROM messages WHERE vsid=? AND turn >= ? AND role IN ('user', 'assistant')",
+            (vsid, cutoff_turn),
+        ).fetchone()
+        cutoff_id = int(cutoff_row[0]) if cutoff_row and cutoff_row[0] is not None else 0
+
+        items: list[tuple[tuple[int, int, int], str, Any]] = []
+        for mid, role, text in self._db.execute(
+            "SELECT id, role, text FROM messages WHERE vsid=? AND id >= ? ORDER BY id", (vsid, cutoff_id)
+        ):
+            if role in ("user", "assistant"):
+                items.append(((mid, 0, 0), "message", (role, text)))
+
+        latest_cid_row = self._db.execute(
+            "SELECT cid FROM compactions WHERE vsid=? AND status='completed' AND summary != ''"
+            " ORDER BY anchor DESC, rowid DESC LIMIT 1",
+            (vsid,),
+        ).fetchone()
+        latest_cid = latest_cid_row[0] if latest_cid_row else None
+
+        for rowid, cid, status, summary, anchor in self._db.execute(
+            "SELECT rowid, cid, status, summary, anchor FROM compactions WHERE vsid=?", (vsid,)
+        ):
+            if anchor >= cutoff_id or cid == latest_cid:
+                items.append(((anchor, 1, rowid), "compaction", (cid, status, summary)))
+
+        items.sort(key=lambda x: x[0])
+        return [(kind, payload) for _, kind, payload in items], omitted_turns
 
     def last_turn(self, vsid: str) -> int:
         row = self._db.execute("SELECT MAX(turn) FROM messages WHERE vsid = ?", (vsid,)).fetchone()
