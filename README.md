@@ -74,7 +74,8 @@ acpw status acpw-24          # 查看单个会话详情及 ID 绑定树（支持
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）
-acpw clean --days 30         # 清理 30 天未活跃的已退出会话
+acpw clean                   # 清理已退出的空会话（无对话消息/轮次）
+acpw clean -d 30             # 清理 30 天未活跃的已退出会话
 ```
 
 ## 工作原理

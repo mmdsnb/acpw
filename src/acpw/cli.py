@@ -36,7 +36,8 @@ examples:
   acpw check opencode                        # verify it speaks ACP
   acpw acp                                   # run the proxy over stdio
   acpw http --port 8000                      # or over Streamable HTTP
-  acpw clean --days 30                       # delete exited sessions older than 30 days
+  acpw clean                                 # delete empty exited sessions
+  acpw clean -d 30                           # delete exited sessions older than 30 days
 """
 
 BACKEND_EXAMPLES = """\
@@ -154,8 +155,17 @@ def main(argv: list[str] | None = None) -> int:
     status.add_argument("-a", "--all", action="store_true", help="include working directory (cwd)")
     status.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
-    clean = sub.add_parser("clean", help="delete exited sessions older than N days")
-    clean.add_argument("--days", type=int, default=30, help="age threshold in days (default: 30)")
+    clean = sub.add_parser(
+        "clean",
+        help="delete empty exited sessions, or exited sessions older than N days (-d)",
+    )
+    clean.add_argument(
+        "-d",
+        "--days",
+        type=int,
+        default=None,
+        help="delete exited sessions inactive for more than N days (instead of empty sessions)",
+    )
     clean.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
     check = sub.add_parser(
@@ -731,28 +741,42 @@ def _preview(text: str, limit: int = 48) -> str:
 
 
 def _clean(args: argparse.Namespace) -> int:
-    if args.days < 0:
-        raise SystemExit("--days must be >= 0")
+    days: int | None = args.days
+    if days is not None and days < 0:
+        raise SystemExit("-d/--days must be >= 0")
     with Store(_db_path(args.home)) as store:
-        cutoff = time.time() - args.days * 86400
+        cutoff = (time.time() - days * 86400) if days is not None else None
         gone: list[str] = []
-        for vsid, _backend, pid, ts, _title in store.activity():
+        for vsid, pid, ts, is_empty in store.clean_candidates():
             endpoints = store.session_endpoints(vsid)
             alias_ts = [ep.ts for ep in endpoints if ep.vsid != vsid]
             latest_ts = max([ts, *alias_ts])
             is_alive = any(_alive(ep.pid) for ep in endpoints if ep.pid > 0) or _alive(pid)
-            if latest_ts < cutoff and not is_alive:
+            if is_alive:
+                continue
+            if cutoff is None:
+                if is_empty:
+                    gone.append(vsid)
+            elif latest_ts < cutoff:
                 gone.append(vsid)
         if gone:
             store.purge(gone)
             note = "" if store.vacuum() else " (vacuum skipped: database busy)"
-            print(f"removed {len(gone)} exited session(s) inactive for more than {args.days} day(s){note}")
+            if days is None:
+                print(f"removed {len(gone)} empty exited session(s){note}")
+            else:
+                print(f"removed {len(gone)} exited session(s) inactive for more than {days} day(s){note}")
         else:
-            print(f"nothing to clean: no exited sessions older than {args.days} day(s)")
+            if days is None:
+                print("nothing to clean: no empty exited sessions")
+            else:
+                print(f"nothing to clean: no exited sessions older than {days} day(s)")
     return 0
 
 
 def _alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:
+    if pid <= 0:
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:

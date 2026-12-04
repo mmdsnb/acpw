@@ -137,6 +137,56 @@ def test_status_shows_activity(tmp_path: Path, capsys: pytest.CaptureFixture[str
     assert str(tmp_path) in out_all
 
 
+def test_clean_default_removes_only_empty_exited_sessions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    db = tmp_path / "acpw.db"
+    dead_pid = 999999999
+    with Store(db) as store:
+        for vsid in (
+            "acpw-empty-dead",
+            "acpw-empty-titled",
+            "acpw-empty-orphan",
+            "acpw-empty-live",
+            "acpw-with-msg",
+            "acpw-with-turn",
+            "acpw-with-compaction",
+        ):
+            store.add_session(vsid, str(tmp_path))
+
+        store.touch("acpw-empty-dead", "test", dead_pid)
+        store.set_title("acpw-empty-titled", "only title")
+        store.touch("acpw-empty-titled", "test", dead_pid)
+        # acpw-empty-orphan intentionally has no activity row
+        store.touch("acpw-empty-live", "test", os.getpid())
+
+        store.add_message("acpw-with-msg", 1, "user", "hello")
+        store.touch("acpw-with-msg", "test", dead_pid)
+
+        store.record_turn("acpw-with-turn", 1, "end_turn")
+        store.touch("acpw-with-turn", "test", dead_pid)
+
+        store.apply_compaction("acpw-with-compaction", "c1", status="completed", summary="summary")
+        store.touch("acpw-with-compaction", "test", dead_pid)
+
+    assert cli.main(["clean", "--home", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "removed 3 empty exited session(s)" in out
+
+    with Store(db) as store:
+        assert {row[0] for row in store.activity()} == {
+            "acpw-empty-live",
+            "acpw-with-msg",
+            "acpw-with-turn",
+            "acpw-with-compaction",
+        }
+        remaining = {row[0] for row in store._db.execute("SELECT vsid FROM sessions")}
+        assert remaining == {
+            "acpw-empty-live",
+            "acpw-with-msg",
+            "acpw-with-turn",
+            "acpw-with-compaction",
+        }
+
+
 def test_clean_removes_only_old_exited_sessions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db = tmp_path / "acpw.db"
     store = Store(db)
@@ -152,9 +202,9 @@ def test_clean_removes_only_old_exited_sessions(tmp_path: Path, capsys: pytest.C
     with sqlite3.connect(db) as conn:
         conn.execute("UPDATE activity SET ts = ? WHERE vsid IN ('acpw-old', 'acpw-live')", (old_ts,))
 
-    assert cli.main(["clean", "--home", str(tmp_path)]) == 0
+    assert cli.main(["clean", "--home", str(tmp_path), "-d", "30"]) == 0
     out = capsys.readouterr().out
-    assert "removed 1 exited session(s)" in out
+    assert "removed 1 exited session(s) inactive for more than 30 day(s)" in out
 
     store = Store(db)
     assert {row[0] for row in store.activity()} == {"acpw-new", "acpw-live"}
@@ -166,7 +216,9 @@ def test_clean_removes_only_old_exited_sessions(tmp_path: Path, capsys: pytest.C
 
 def test_clean_nothing_to_do(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["clean", "--home", str(tmp_path)]) == 0
-    assert "nothing to clean" in capsys.readouterr().out
+    assert "nothing to clean: no empty exited sessions" in capsys.readouterr().out
+    assert cli.main(["clean", "--home", str(tmp_path), "-d", "30"]) == 0
+    assert "nothing to clean: no exited sessions older than 30 day(s)" in capsys.readouterr().out
 
 
 def test_acp_without_backends_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
