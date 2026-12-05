@@ -79,6 +79,10 @@ HANDOFF_HEADER = (
     "请仅记住背景并简短确认已收到，不要执行任何操作或调用工具，等待下一条用户消息。\n\n"
 )
 PROBE_FAILURE_BACKOFF = 60.0
+# ACP 规范将 -32000 保留给 AuthRequired，代理自身状态/业务拒绝一律使用 -32001 避免客户端误判为鉴权过期
+PROXY_ERROR_CODE = -32001
+THOUGHT_LEVEL_ID = "thought_level"
+_THOUGHT_LEVEL_COMPAT_IDS = frozenset({THOUGHT_LEVEL_ID, "effort"})
 
 YOLO_MODE_ID = "bypassPermissions"
 YOLO_MODE = SessionMode(
@@ -505,7 +509,7 @@ class ProxyAgent:
     async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
         sess = self._get_session(session_id)
         if sess.busy:
-            raise RequestError(-32000, "该会话上一轮尚未结束")
+            raise RequestError(PROXY_ERROR_CODE, "该会话上一轮尚未结束")
 
         raw_text = "".join(getattr(b, "text", "") for b in prompt if getattr(b, "type", None) == "text")
         is_retry = False
@@ -529,6 +533,7 @@ class ProxyAgent:
             sess.needs_rebuild = True
 
         stored_text = _prompt_text(prompt)
+        prev_turn = sess.turn
         turn = max(sess.turn, db_last_turn) + 1
         sess.turn = turn
         sess.busy = True
@@ -559,7 +564,12 @@ class ProxyAgent:
                 return PromptResponse(stop_reason="cancelled")
             except BaseException:
                 self._cancel_perm_tasks(sess)
-                self._flush_assistant(sess)
+                if saved and not sess.assistant_buf and not is_retry:
+                    # 后端直接拒绝本轮（如 401 AuthRequired / -32603）且无回复时回滚悬空用户消息
+                    self._store.delete_turn_messages(canonical, turn)
+                    sess.turn = prev_turn
+                else:
+                    self._flush_assistant(sess)
                 raise
         finally:
             sess.busy = False
@@ -600,6 +610,29 @@ class ProxyAgent:
                 return SetSessionConfigOptionResponse(
                     config_options=self._synth_options(session_id, sess.native_config_options)
                 )
+
+        if not is_model and not is_mode:
+            native_ids = {getattr(opt, "id", None) for opt in (sess.native_config_options or [])}
+            native_tl = _thought_level_option(sess)
+            is_thought = (
+                (native_tl is not None and config_id == getattr(native_tl, "id", None))
+                or config_id == THOUGHT_LEVEL_ID
+                or (config_id in _THOUGHT_LEVEL_COMPAT_IDS and config_id not in native_ids)
+            )
+            if is_thought:
+                if native_tl is None:
+                    # 当前后端无 thought_level 选项（如刚切后端时前端旧弹窗连选）：静默刷新选项，不发必错请求
+                    return SetSessionConfigOptionResponse(
+                        config_options=self._synth_options(session_id, sess.native_config_options)
+                    )
+                if isinstance(value, str):
+                    valid_values = _select_option_values(getattr(native_tl, "options", None))
+                    if valid_values and value not in valid_values:
+                        # 旧后端档位（如 opencode 的 max）在新后端不存在：静默返回最新选项对齐前端
+                        return SetSessionConfigOptionResponse(
+                            config_options=self._synth_options(session_id, sess.native_config_options)
+                        )
+                config_id = str(native_tl.id)
 
         backend = self._require_backend()
         assert sess.bsid is not None
@@ -2050,6 +2083,13 @@ class ProxyAgent:
             if cat == "mode":
                 out.append(self._synth_mode_option(sess, option))
                 continue
+            if cat == "thought_level":
+                # 按 ACP 标准 category 统一对外 ID，避免跨后端（如 effort <-> thought_level）切换时前端旧弹窗报错
+                if getattr(option, "id", None) != THOUGHT_LEVEL_ID and hasattr(option, "model_copy"):
+                    out.append(option.model_copy(update={"id": THOUGHT_LEVEL_ID}))
+                else:
+                    out.append(option)
+                continue
             out.append(option)
         if model is not None and not replaced:
             out.insert(0, model)
@@ -2080,7 +2120,7 @@ class ProxyAgent:
     async def _switch(self, vsid: str, target_name: str, raw_model: str) -> list[Any]:
         async with self._backend_lock:
             if any(s.busy for s in self._sessions.values()):
-                raise RequestError(-32000, "有会话尚未结束，turn 边界后再切换后端")
+                raise RequestError(PROXY_ERROR_CODE, "有会话尚未结束，turn 边界后再切换后端")
             target = self._backends[target_name]
             sess = self._get_session(vsid)
             canonical = sess.canonical_vsid
@@ -2108,7 +2148,7 @@ class ProxyAgent:
                     self._b2v.pop(temp_bsid, None)
                     self._pending_commands.pop(temp_bsid, None)
                 await new.stop()
-                raise RequestError(-32000, f"切换到 {target_name} 失败: {exc}") from exc
+                raise RequestError(PROXY_ERROR_CODE, f"切换到 {target_name} 失败: {exc}") from exc
 
             with self._suppress(created.session_id):
                 for other_vsid, other in self._sessions.items():
@@ -2227,6 +2267,15 @@ def _mode_config_option(sess: _Session | None) -> Any | None:
         return None
     for opt in sess.native_config_options or []:
         if getattr(opt, "category", None) == "mode":
+            return opt
+    return None
+
+
+def _thought_level_option(sess: _Session | None) -> Any | None:
+    if sess is None:
+        return None
+    for opt in sess.native_config_options or []:
+        if getattr(opt, "category", None) == "thought_level":
             return opt
     return None
 

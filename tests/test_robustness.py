@@ -1648,3 +1648,161 @@ def test_stale_model_cache_swr_skips_update_when_unchanged(tmp_path: Path, monke
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_busy_prompt_and_switch_use_non_auth_error_code(tmp_path: Path) -> None:
+    """代理内部 busy 拒绝必须使用 -32001，绝不冒用 ACP 的 AuthRequired (-32000)。"""
+    store = Store(tmp_path / "acpw.db")
+    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+
+    async def run() -> None:
+        agent = ProxyAgent([Backend("a", ["echo"]), Backend("b", ["echo"])], store, backend_name="a")
+        agent.on_connect(_StubClient())
+        agent._backend = _StubBackendProc(_StubBackendClient())  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        sess = agent._get_session(created.session_id)
+        sess.busy = True
+        try:
+            with pytest.raises(RequestError) as prompt_exc:
+                await agent.prompt(created.session_id, [TextContentBlock(text="still busy")])
+            assert prompt_exc.value.code == -32001
+
+            with pytest.raises(RequestError) as switch_exc:
+                await agent.set_config_option("model", created.session_id, "b/b1")
+            assert switch_exc.value.code == -32001
+        finally:
+            sess.busy = False
+            await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_prompt_rpc_error_rolls_back_dangling_user_message(tmp_path: Path) -> None:
+    """后端直接以 RPC 错误（如 401 AuthRequired）拒收且无回复时，回滚刚落库的悬空用户消息。"""
+    store = Store(tmp_path / "acpw.db")
+
+    class _AuthFailBackend(_StubBackendClient):
+        def __init__(self, agent_ref: list[ProxyAgent]) -> None:
+            super().__init__()
+            self.agent_ref = agent_ref
+            self.emit_partial = False
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            if self.emit_partial:
+                await self.agent_ref[0].forward_update(
+                    session_id, AgentMessageChunk(content=TextContentBlock(text="partial"))
+                )
+            raise RequestError(-32000, "provider authentication required")
+
+    async def run() -> None:
+        holder: list[ProxyAgent] = []
+        agent = ProxyAgent([Backend("a", ["echo"])], store, backend_name="a")
+        holder.append(agent)
+        agent.on_connect(_StubClient())
+        backend_client = _AuthFailBackend(holder)
+        agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        with pytest.raises(RequestError) as exc:
+            await agent.prompt(vsid, [TextContentBlock(text="first attempt")])
+        assert exc.value.code == -32000
+        # 无任何 assistant 输出时回滚用户消息与 turn 编号，不留悬空记录
+        assert store.history(vsid) == []
+        assert agent._get_session(vsid).turn == 0
+
+        # 若已产生部分 assistant 回复才抛错，则保留双方记录不丢数据
+        backend_client.emit_partial = True
+        with pytest.raises(RequestError):
+            await agent.prompt(vsid, [TextContentBlock(text="second attempt")])
+        assert store.history(vsid) == [("user", "second attempt"), ("assistant", "partial")]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_thought_level_normalization_and_cross_backend_fallback(tmp_path: Path) -> None:
+    """按 category=='thought_level' 统一对外 ID、动态回译后端真实 ID，并对跨后端不兼容档位静默刷新。"""
+    store = Store(tmp_path / "acpw.db")
+
+    class _ThoughtBackend(_StubBackendClient):
+        def __init__(self, tl_id: str | None, tl_values: list[str] | None) -> None:
+            super().__init__()
+            self.tl_id = tl_id
+            self.tl_values = tl_values or []
+            self.tl_current = self.tl_values[0] if self.tl_values else None
+
+        def _config_options(self, current_model: str | None = None) -> list[Any]:
+            opts = super()._config_options(current_model)
+            if self.tl_id is not None and self.tl_values:
+                opts.append(
+                    SessionConfigOptionSelect(
+                        id=self.tl_id,
+                        name="Reasoning Effort",
+                        category="thought_level",
+                        type="select",
+                        current_value=self.tl_current or self.tl_values[0],
+                        options=[SessionConfigSelectOption(value=v, name=v.title()) for v in self.tl_values],
+                    )
+                )
+            return opts
+
+        async def set_config_option(
+            self, config_id: str, session_id: str, value: str | bool
+        ) -> SetSessionConfigOptionResponse:
+            self.config_calls.append((config_id, session_id, value))
+            if self.tl_id is not None and config_id == self.tl_id and isinstance(value, str):
+                self.tl_current = value
+                return SetSessionConfigOptionResponse(config_options=self._config_options())
+            return await super().set_config_option(config_id, session_id, value)
+
+    async def run() -> None:
+        # 1. opencode 风格（原生 id="effort", category="thought_level"）对外统一暴露为 id="thought_level"
+        agent = ProxyAgent([Backend("a", ["echo"])], store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+        opencode_like = _ThoughtBackend("effort", ["low", "high", "max"])
+        agent._backend = _StubBackendProc(opencode_like)  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        tl_opt = next(o for o in (created.config_options or []) if getattr(o, "category", None) == "thought_level")
+        assert tl_opt.id == "thought_level"
+
+        # 前端按统一 id="thought_level" 设置，acpw 动态回译成后端原生 id="effort"
+        resp = await agent.set_config_option("thought_level", vsid, "max")
+        assert opencode_like.config_calls[-1] == ("effort", "b-1", "max")
+        tl_after = next(o for o in (resp.config_options or []) if getattr(o, "category", None) == "thought_level")
+        assert tl_after.id == "thought_level"
+        assert tl_after.current_value == "max"
+
+        # 2. 切到 agy 风格（原生 id="thought_level", 仅支持 low/high）后收到旧弹窗发来的 effort
+        agy_like = _ThoughtBackend("thought_level", ["low", "high"])
+        agent._backend = _StubBackendProc(agy_like)  # type: ignore[assignment]
+        sess = agent._get_session(vsid)
+        sess.native_config_options = agy_like._config_options()
+
+        # 合法值自动回译为 thought_level 转发给 agy
+        resp2 = await agent.set_config_option("effort", vsid, "high")
+        assert agy_like.config_calls[-1] == ("thought_level", "b-1", "high")
+        assert any(getattr(o, "id", None) == "thought_level" for o in (resp2.config_options or []))
+
+        # 不存在的旧档位（max）不转发给必报错的后端，而是直接返回最新选项刷新前端
+        prev_len = len(agy_like.config_calls)
+        resp3 = await agent.set_config_option("effort", vsid, "max")
+        assert len(agy_like.config_calls) == prev_len
+        tl_opt3 = next(o for o in (resp3.config_options or []) if getattr(o, "category", None) == "thought_level")
+        assert [o.value for o in tl_opt3.options] == ["low", "high"]
+
+        # 3. 切到无 thought_level 选项的后端（如 qoder）：静默刷新，不向后端发必错请求
+        qoder_like = _ThoughtBackend(None, None)
+        agent._backend = _StubBackendProc(qoder_like)  # type: ignore[assignment]
+        sess.native_config_options = qoder_like._config_options()
+        resp4 = await agent.set_config_option("thought_level", vsid, "high")
+        assert qoder_like.config_calls == []
+        assert not any(getattr(o, "category", None) == "thought_level" for o in (resp4.config_options or []))
+
+        await agent.shutdown()
+
+    asyncio.run(run())

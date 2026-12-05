@@ -435,6 +435,12 @@ class Store:
         )
         self._db.commit()
 
+    def delete_turn_messages(self, vsid: str, turn: int) -> None:
+        """回滚未落盘完成的单轮悬空消息（如后端直接拒绝 prompt 且未产出任何回复）。"""
+        self._db.execute("DELETE FROM messages WHERE vsid=? AND turn=?", (vsid, turn))
+        self._db.execute("DELETE FROM turns WHERE vsid=? AND turn=?", (vsid, turn))
+        self._db.commit()
+
     def rollback_last_user_turn(self, vsid: str) -> tuple[str, int] | None:
         """回退最后一个用户轮次：返回 (text, turn) 并删除该轮次起的所有消息/轮次。"""
         row = self._db.execute(

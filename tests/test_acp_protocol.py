@@ -439,12 +439,12 @@ def test_backend_client_safe_b2v_and_reverse_forwarding(tmp_path: Path) -> None:
     bc = BackendClient(agent, owner=owner)
 
     async def run() -> None:
-        # 未知 bsid 不抛 KeyError：permission 返回 cancelled，fs 返回 RequestError(-32000)
+        # 未知 bsid 不抛 KeyError：permission 返回 cancelled，fs 返回 RequestError(-32001)
         resp = await bc.request_permission("b-gone", ToolCallStart(tool_call_id="t1", title="x"), [])
         assert isinstance(resp.outcome, DeniedOutcome)
         with pytest.raises(RequestError) as exc:
             await bc.read_text_file("b-gone", "/tmp/a")
-        assert exc.value.code == -32000
+        assert exc.value.code == -32001
 
         # create_elicitation / mcp_message 自动把 bsid 映射成 vsid
         mode = ElicitationFormSessionMode(

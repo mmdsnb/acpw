@@ -90,12 +90,13 @@ class BackendClient:
     def _v(self, bsid: str) -> str:
         vsid = self.p._b2v.get(bsid)
         if vsid is None:
-            raise RequestError(-32000, f"unknown or closed session: {bsid}")
+            # ACP 规范将 -32000 保留给 AuthRequired，代理内部错误一律使用 -32001 避免客户端误判为鉴权过期
+            raise RequestError(-32001, f"unknown or closed session: {bsid}")
         return vsid
 
     def _client(self) -> Any:
         if self.p._client is None:
-            raise RequestError(-32000, "client not connected")
+            raise RequestError(-32001, "client not connected")
         return self.p._client
 
     def _touch(self) -> None:
