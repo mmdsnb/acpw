@@ -1,9 +1,15 @@
-# ACPW
+<p align="center">
+  <img src="https://raw.githubusercontent.com/mmdsnb/acpw/main/assets/logo.png" alt="ACPW Logo" width="96" />
+</p>
 
-[![PyPI](https://img.shields.io/pypi/v/acpw.svg)](https://pypi.org/project/acpw/)
-[![CI](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml/badge.svg)](https://github.com/mmdsnb/acpw/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+<h1 align="center">ACPW</h1>
+
+<p align="center">
+  <a href="https://pypi.org/project/acpw/"><img src="https://img.shields.io/pypi/v/acpw.svg" alt="PyPI" /></a>
+  <a href="https://github.com/mmdsnb/acpw/actions/workflows/ci.yml"><img src="https://github.com/mmdsnb/acpw/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="License: MIT" /></a>
+</p>
 
 [Agent Client Protocol (ACP)](https://agentclientprotocol.com) 会话保持代理：**一个会话，随时切换背后的 AI Agent。**
 
