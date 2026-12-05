@@ -68,13 +68,15 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 ## CLI
 
 ```bash
-acpw status                  # List sessions (highlights the most recently active ID when linked)
-acpw status -a               # Also show each session's working directory (cwd)
-acpw status acpw-24          # Inspect one session and its linked ID tree (canonical or alias)
+acpw status                  # Runtime overview (memory bars, spawned backends, sessions, DB size)
+acpw sessions                # List sessions (alias: `acpw ls`; highlights most active linked ID)
+acpw sessions -a             # Also show each session's working directory (cwd)
+acpw sessions acpw-24        # Inspect one session and its linked ID tree (canonical or alias)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend
 acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)
-acpw clean --days 30         # Remove exited sessions idle for 30+ days
+acpw clean                   # Remove empty exited sessions
+acpw clean -d 30             # Remove exited sessions idle for 30+ days
 ```
 
 ## How It Works

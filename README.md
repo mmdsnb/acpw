@@ -68,9 +68,10 @@ acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远�
 ## 常用 CLI
 
 ```bash
-acpw status                  # 查看会话（多 ID 绑定时高亮最后活跃 ID）
-acpw status -a               # 查看会话并附带工作目录（cwd）
-acpw status acpw-24          # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
+acpw status                  # 查看运行总览（内存占用、拉起的后端进程树、会话统计与 DB 大小）
+acpw sessions                # 查看会话列表（别名 `acpw ls`，多 ID 绑定时高亮最后活跃 ID）
+acpw sessions -a             # 查看会话并附带工作目录（cwd）
+acpw sessions acpw-24        # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）

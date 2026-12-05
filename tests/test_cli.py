@@ -106,7 +106,7 @@ def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pyte
         cli.main(["backend", "add", "-r", "x", "agent", "acp"])
 
 
-def test_status_shows_activity(
+def test_sessions_and_ls_show_activity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     store = Store(tmp_path / "acpw.db")
@@ -125,7 +125,7 @@ def test_status_shows_activity(
 
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("FORCE_COLOR", raising=False)
-    assert cli.main(["status", "--home", str(tmp_path)]) == 0
+    assert cli.main(["sessions", "--home", str(tmp_path)]) == 0
     out = capsys.readouterr().out
     lines = out.splitlines()
     assert "model" in lines[0]
@@ -140,14 +140,18 @@ def test_status_shows_activity(
     assert "alive[empty]" in row_by_id["acpw-4"]
     assert "cwd" not in lines[0]
 
-    assert cli.main(["status", "-a", "--home", str(tmp_path)]) == 0
+    # `acpw ls` 与 `acpw sessions` 输出一致
+    assert cli.main(["ls", "--home", str(tmp_path)]) == 0
+    assert capsys.readouterr().out == out
+
+    assert cli.main(["sessions", "-a", "--home", str(tmp_path)]) == 0
     out_all = capsys.readouterr().out
     assert "cwd" in out_all.splitlines()[0]
     assert str(tmp_path) in out_all
 
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
-    assert cli.main(["status", "--home", str(tmp_path)]) == 0
+    assert cli.main(["ls", "--home", str(tmp_path)]) == 0
     out_color = capsys.readouterr().out
     assert "\x1b[32malive\x1b[0m\x1b[33m[empty]\x1b[0m" in out_color
     assert "\x1b[2mexited\x1b[0m\x1b[33m[empty]\x1b[0m" in out_color
@@ -430,10 +434,10 @@ def test_check_passes_proxy_and_env_to_subprocess(
     assert seen_np["CUSTOM_VAR"] == "override"
 
 
-def test_status_multi_id_and_branch_detail_view(
+def test_sessions_multi_id_and_branch_detail_view(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """acpw status 展示多 ID（最后活跃放首位+高亮），acpw status <id> 渲染分支树关系，clean 尊重关联活跃端。"""
+    """验证 sessions/ls 多 ID 高亮、sessions/status <id> 分支树及 clean 活跃端保护。"""
     home = tmp_path / "data"
     db = home / "acpw.db"
     now = time.time()
@@ -465,7 +469,7 @@ def test_status_multi_id_and_branch_detail_view(
     # 1) 总览列表（无颜色模式）：最后活跃 ID (alias1) 排首位，合并为一行，且因 alias1 存活状态为 alive
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("FORCE_COLOR", raising=False)
-    assert cli.main(["status", "--home", str(home)]) == 0
+    assert cli.main(["sessions", "--home", str(home)]) == 0
     out_plain = capsys.readouterr().out
     lines = [line for line in out_plain.splitlines() if line.strip()]
     assert len(lines) == 2  # header + 1 条规范会话（无重复行）
@@ -477,14 +481,14 @@ def test_status_multi_id_and_branch_detail_view(
     # 2) 总览列表（开启颜色）：最后活跃 ID (alias1) 带高亮 ANSI 颜色
     monkeypatch.delenv("NO_COLOR", raising=False)
     monkeypatch.setenv("FORCE_COLOR", "1")
-    assert cli.main(["status", "--home", str(home)]) == 0
+    assert cli.main(["sessions", "--home", str(home)]) == 0
     out_color = capsys.readouterr().out
     assert f"\x1b[1;36m{alias1}\x1b[0m" in out_color
 
-    # 3) 单会话详情（分别按 root 与按 alias1 查询）：树状分支结构清晰呈现
+    # 3) 单会话详情（sessions <id> 与兼容入口 status <id> 输出一致）
     monkeypatch.setenv("NO_COLOR", "1")
     monkeypatch.delenv("FORCE_COLOR", raising=False)
-    assert cli.main(["status", "--home", str(home), alias1]) == 0
+    assert cli.main(["sessions", "--home", str(home), alias1]) == 0
     detail = capsys.readouterr().out
     assert f"Session {root}  (跨端续聊)  [via alias {alias1}]" in detail
     assert "Session IDs (3 linked, * = last active):" in detail
@@ -493,10 +497,117 @@ def test_status_multi_id_and_branch_detail_view(
     assert f"    └─● {alias2}" in detail
     assert "zed" in detail and "toad" in detail and "(active)" in detail
 
+    assert cli.main(["status", "--home", str(home), alias1]) == 0
+    assert capsys.readouterr().out == detail
+
     # 4) 未知会话 ID 返回 1
-    assert cli.main(["status", "--home", str(home), "acpw-9999"]) == 1
+    assert cli.main(["sessions", "--home", str(home), "acpw-9999"]) == 1
     assert "session not found" in capsys.readouterr().err
 
     # 5) clean 不清理仍有关联活跃端的规范会话
     assert cli.main(["clean", "--home", str(home), "--days", "0"]) == 0
     assert "nothing to clean" in capsys.readouterr().out
+
+
+def test_status_overview_shows_db_sessions_backends_and_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """acpw status 展示数据库大小、配置后端、会话统计分布条以及 acpw 与子后端进程树内存图。"""
+    cfg = tmp_path / "config.toml"
+    home = tmp_path / "data"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+
+    # DB 尚未创建时运行 status 不应产生空库文件
+    monkeypatch.setattr(cli, "_read_proc_snapshot", lambda: {})
+    assert cli.main(["status", "--home", str(home)]) == 0
+    out_empty = capsys.readouterr().out
+    assert "(not created yet)" in out_empty
+    assert "Sessions  0 total" in out_empty
+    assert "Processes  none running" in out_empty
+    assert not (home / "acpw.db").exists()
+
+    # 注册后端并写入会话数据
+    assert cli.main(["backend", "add", "agy", "agy", "acp"]) == 0
+    assert cli.main(["backend", "add", "opencode", "opencode", "acp"]) == 0
+    capsys.readouterr()
+
+    live_acpw_pid = 41000
+    live_child_pid = 41001
+    dead_pid = 99999999
+    with Store(home / "acpw.db") as store:
+        store.add_session("acpw-1", "/repo/a")
+        store.add_message("acpw-1", 1, "user", "hi")
+        store.add_message("acpw-1", 1, "assistant", "hello")
+        store.touch("acpw-1", "agy", live_acpw_pid, client_vsid="acpw-1", client_name="toad")
+
+        store.add_session("acpw-2", "/repo/b")
+        store.touch("acpw-2", "agy", dead_pid)
+
+        store.add_session("acpw-3", "/repo/c")
+        store.add_message("acpw-3", 1, "user", "question")
+        store.touch("acpw-3", "opencode", dead_pid)
+
+    fake_snapshot = {
+        live_acpw_pid: cli._ProcInfo(
+            pid=live_acpw_pid,
+            ppid=1,
+            rss_bytes=60 * 1024 * 1024,
+            elapsed_sec=1500.0,
+            argv=["/usr/bin/python3", "/usr/local/bin/acpw", "acp"],
+        ),
+        live_child_pid: cli._ProcInfo(
+            pid=live_child_pid,
+            ppid=live_acpw_pid,
+            rss_bytes=260 * 1024 * 1024,
+            elapsed_sec=1490.0,
+            argv=["/home/user/.local/bin/agy", "acp"],
+        ),
+    }
+    monkeypatch.setattr(cli, "_read_proc_snapshot", lambda: fake_snapshot)
+    monkeypatch.setattr(cli, "_alive", lambda pid, **kw: pid in fake_snapshot)
+
+    assert cli.main(["status", "--home", str(home)]) == 0
+    out = capsys.readouterr().out
+    assert "2 configured: agy, opencode" in out
+    assert "3 total  (1 alive · 2 exited · 1 empty · 3 msgs)" in out
+    assert "agy" in out and "67%" in out
+    assert "opencode" in out and "33%" in out
+    assert "1 acpw · 1 spawned · 320 MB RSS" in out
+    assert "● acpw acp" in out and "60.0 MB" in out and "(acpw-1)" in out
+    assert "└─ agy acp" in out and "260 MB" in out and f"pid {live_child_pid}" in out
+    assert "████████████" in out
+
+
+def test_read_proc_snapshot_parses_synthetic_proc(tmp_path: Path) -> None:
+    """_read_proc_snapshot 正确解析 /proc 内存/父子关系/时长，并过滤线程 TID 与僵尸进程。"""
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    hz = int(os.sysconf("SC_CLK_TCK"))
+    (proc / "uptime").write_text("1000.00 500.00\n")
+
+    def make_proc(
+        pid: int, ppid: int, tgid: int, state: str, rss_kb: int, cmd: bytes, elapsed_sec: int
+    ) -> None:
+        d = proc / str(pid)
+        d.mkdir()
+        (d / "status").write_text(f"State:\t{state}\nTgid:\t{tgid}\nPid:\t{pid}\nPPid:\t{ppid}\nVmRSS:\t{rss_kb} kB\n")
+        (d / "cmdline").write_bytes(cmd)
+        start_ticks = (1000 - elapsed_sec) * hz
+        # stat 字段 3..22（索引 0..19）
+        fields = [state.split()[0], str(ppid), *(["0"] * 17), str(start_ticks)]
+        (d / "stat").write_text(f"{pid} (proc name) " + " ".join(fields) + "\n")
+
+    make_proc(100, 1, 100, "S (sleeping)", 61440, b"/usr/bin/python\x00/bin/acpw\x00acp\x00", 120)
+    make_proc(101, 100, 101, "S (sleeping)", 204800, b"/usr/bin/agy\x00acp\x00", 60)
+    make_proc(102, 100, 100, "S (sleeping)", 61440, b"thread\x00", 60)  # 线程 TID，应跳过
+    make_proc(103, 100, 103, "Z (zombie)", 0, b"dead\x00", 30)  # 僵尸进程，应跳过
+
+    snap = cli._read_proc_snapshot(proc_root=proc)
+    assert set(snap.keys()) == {100, 101}
+    assert snap[100].rss_bytes == 61440 * 1024
+    assert snap[100].argv == ["/usr/bin/python", "/bin/acpw", "acp"]
+    assert snap[100].elapsed_sec == pytest.approx(120.0, abs=1.0)
+    assert snap[101].ppid == 100
+    assert snap[101].rss_bytes == 204800 * 1024

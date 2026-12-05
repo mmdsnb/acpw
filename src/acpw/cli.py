@@ -5,8 +5,11 @@ import asyncio
 import logging
 import os
 import shlex
+import subprocess
 import sys
 import time
+from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
@@ -36,6 +39,8 @@ examples:
   acpw check opencode                        # verify it speaks ACP
   acpw acp                                   # run the proxy over stdio
   acpw http --port 8000                      # or over Streamable HTTP
+  acpw status                                # runtime overview (processes, memory, db)
+  acpw sessions                              # list sessions (alias: acpw ls)
   acpw clean                                 # delete empty exited sessions
   acpw clean -d 30                           # delete exited sessions older than 30 days
 """
@@ -145,14 +150,27 @@ def main(argv: list[str] | None = None) -> int:
     brm = bsub.add_parser("remove", help="remove a backend")
     brm.add_argument("name")
 
-    status = sub.add_parser("status", help="show active sessions or inspect one session")
-    status.add_argument(
+    sessions = sub.add_parser(
+        "sessions",
+        aliases=["ls"],
+        help="list sessions or inspect one session (alias: ls)",
+    )
+    sessions.add_argument(
         "session_id",
         nargs="?",
         default=None,
         help="optional session ID (canonical or alias) to inspect its linked ID tree",
     )
-    status.add_argument("-a", "--all", action="store_true", help="include working directory (cwd)")
+    sessions.add_argument("-a", "--all", action="store_true", help="include working directory (cwd)")
+    sessions.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
+    status = sub.add_parser("status", help="show runtime overview (processes, memory, sessions, db)")
+    status.add_argument(
+        "session_id",
+        nargs="?",
+        default=None,
+        help="optional session ID to inspect (shortcut for `acpw sessions <id>`)",
+    )
     status.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
     clean = sub.add_parser(
@@ -222,7 +240,9 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args)
     if args.command == "clean":
         return _clean(args)
-    return _status(args.home, show_all=args.all, session_id=args.session_id)
+    if args.command in ("sessions", "ls"):
+        return _sessions(args.home, show_all=args.all, session_id=args.session_id)
+    return _status_overview(args.home, session_id=args.session_id)
 
 
 def _db_path(home: str | None) -> Path:
@@ -694,7 +714,7 @@ def _status_detail(store: Store, raw_id: str, *, color: bool) -> int:
 
 
 def _format_state_cell(is_alive: bool, is_empty: bool, *, color: bool) -> tuple[str, int]:
-    """格式化 status 列表中的 state 列：空会话追加 [empty] 标识。"""
+    """格式化 sessions 列表中的 state 列：空会话追加 [empty] 标识。"""
     base = "alive" if is_alive else "exited"
     plain = f"{base}[empty]" if is_empty else base
     colored = _ansi(base, "32" if is_alive else "2", color)
@@ -703,7 +723,7 @@ def _format_state_cell(is_alive: bool, is_empty: bool, *, color: bool) -> tuple[
     return colored, len(plain)
 
 
-def _status(home: str | None, *, show_all: bool = False, session_id: str | None = None) -> int:
+def _sessions(home: str | None, *, show_all: bool = False, session_id: str | None = None) -> int:
     db = _db_path(home)
     color = _use_color()
     with Store(db) as store:
@@ -743,6 +763,473 @@ def _status(home: str | None, *, show_all: bool = False, session_id: str | None 
                 f"{_pad(sess_col, sess_len, w_sess)}  {backend:<{w_back}}  {model:<{w_model}}  "
                 f"{_pad(state_col, state_len, w_state)}  {stamp:<19}{cwd_col}  {label}"
             )
+    return 0
+
+
+@dataclass(frozen=True)
+class _ProcInfo:
+    pid: int
+    ppid: int
+    rss_bytes: int
+    elapsed_sec: float | None
+    argv: list[str]
+
+
+def _shorten_home(path: Path) -> str:
+    try:
+        home = Path.home()
+    except RuntimeError:
+        return str(path)
+    try:
+        rel = path.relative_to(home)
+        return f"~/{rel}" if str(rel) != "." else "~"
+    except ValueError:
+        return str(path)
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    kb = n / 1024
+    if kb < 1024:
+        return f"{kb:.0f} KB" if kb >= 100 else f"{kb:.1f} KB"
+    mb = kb / 1024
+    if mb < 1024:
+        return f"{mb:.0f} MB" if mb >= 100 else f"{mb:.1f} MB"
+    return f"{mb / 1024:.2f} GB"
+
+
+def _fmt_duration(seconds: float | None) -> str:
+    if seconds is None or seconds < 0:
+        return "-"
+    s = int(seconds)
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    if h < 24:
+        return f"{h}h{m:02d}m" if m else f"{h}h"
+    d, h = divmod(h, 24)
+    return f"{d}d{h}h" if h else f"{d}d"
+
+
+def _bar(value: float, maximum: float, width: int = 12, *, code: str = "36", color: bool = False) -> tuple[str, int]:
+    if value > 0 and maximum > 0:
+        filled = max(1, min(width, round(value / maximum * width)))
+    else:
+        filled = 0
+    full = "█" * filled
+    empty = "░" * (width - filled)
+    colored = (_ansi(full, code, color) if full else "") + (_ansi(empty, "2", color) if empty else "")
+    return colored, width
+
+
+def _parse_ps_etime(raw: str) -> float | None:
+    """解析 ps etime 字段：[[dd-]hh:]mm:ss。"""
+    raw = raw.strip()
+    if not raw:
+        return None
+    days = 0
+    if "-" in raw:
+        d_part, raw = raw.split("-", 1)
+        if not d_part.isdigit():
+            return None
+        days = int(d_part)
+    parts = raw.split(":")
+    if not all(p.isdigit() for p in parts):
+        return None
+    if len(parts) == 2:
+        h, m, s = 0, int(parts[0]), int(parts[1])
+    elif len(parts) == 3:
+        h, m, s = int(parts[0]), int(parts[1]), int(parts[2])
+    else:
+        return None
+    return float(days * 86400 + h * 3600 + m * 60 + s)
+
+
+def _read_proc_snapshot(*, proc_root: Path = Path("/proc")) -> dict[int, _ProcInfo]:
+    """读取本机进程表快照（Linux 读 /proc，其他 POSIX 退化调用 ps）。"""
+    if proc_root.is_dir():
+        uptime: float | None = None
+        uptime_file = proc_root / "uptime"
+        if uptime_file.is_file():
+            try:
+                uptime = float(uptime_file.read_text(errors="replace").split()[0])
+            except (OSError, ValueError, IndexError):
+                uptime = None
+        try:
+            hz = int(os.sysconf("SC_CLK_TCK"))
+        except (AttributeError, ValueError, OSError):
+            hz = 100
+        out: dict[int, _ProcInfo] = {}
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return out
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            pid = int(entry.name)
+            status_file = entry / "status"
+            try:
+                status_text = status_file.read_text(errors="replace")
+            except OSError:
+                continue
+            ppid = 0
+            tgid = pid
+            rss_bytes = 0
+            zombie = False
+            for line in status_text.splitlines():
+                if line.startswith("State:") and line.split(":", 1)[1].lstrip().startswith("Z"):
+                    zombie = True
+                    break
+                if line.startswith("Tgid:"):
+                    try:
+                        tgid = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif line.startswith("PPid:"):
+                    try:
+                        ppid = int(line.split(":", 1)[1].strip())
+                    except ValueError:
+                        pass
+                elif line.startswith("VmRSS:"):
+                    fields = line.split(":", 1)[1].split()
+                    if fields and fields[0].isdigit():
+                        rss_bytes = int(fields[0]) * 1024
+            if zombie or tgid != pid:
+                continue
+            argv: list[str] = []
+            try:
+                raw_cmd = (entry / "cmdline").read_bytes()
+                if raw_cmd:
+                    argv = [part.decode("utf-8", errors="replace") for part in raw_cmd.split(b"\x00") if part]
+            except OSError:
+                pass
+            elapsed: float | None = None
+            if uptime is not None and hz > 0:
+                try:
+                    stat_text = (entry / "stat").read_text(errors="replace")
+                    idx = stat_text.rfind(")")
+                    if idx != -1:
+                        rest = stat_text[idx + 2 :].split()
+                        if len(rest) > 19:
+                            elapsed = max(0.0, uptime - int(rest[19]) / hz)
+                except (OSError, ValueError):
+                    pass
+            out[pid] = _ProcInfo(pid=pid, ppid=ppid, rss_bytes=rss_bytes, elapsed_sec=elapsed, argv=argv)
+        return out
+
+    # 非 Linux（如 macOS）退化调用一次 ps
+    try:
+        res = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,rss=,etime=,args="],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0:
+        return {}
+    out = {}
+    for line in res.stdout.splitlines():
+        parts = line.strip().split(None, 4)
+        if len(parts) < 4:
+            continue
+        try:
+            pid = int(parts[0])
+            ppid = int(parts[1])
+            rss_bytes = int(parts[2]) * 1024
+        except ValueError:
+            continue
+        elapsed = _parse_ps_etime(parts[3])
+        cmd_str = parts[4] if len(parts) > 4 else ""
+        try:
+            argv = shlex.split(cmd_str) if cmd_str else []
+        except ValueError:
+            argv = cmd_str.split()
+        out[pid] = _ProcInfo(pid=pid, ppid=ppid, rss_bytes=rss_bytes, elapsed_sec=elapsed, argv=argv)
+    return out
+
+
+def _short_cmd(argv: list[str], limit: int = 28) -> str:
+    if not argv:
+        return "?"
+    exe = Path(argv[0]).name
+    rest = argv[1:]
+    if exe.startswith("python") and rest:
+        if rest[0] == "-m" and len(rest) >= 2:
+            parts = [rest[1], *rest[2:]]
+        elif Path(rest[0]).name == "acpw":
+            parts = ["acpw", *rest[1:]]
+        else:
+            parts = [exe, Path(rest[0]).name, *rest[1:]]
+    else:
+        parts = [exe, *rest]
+    return _preview(" ".join(parts), limit)
+
+
+def _is_acpw_proxy_argv(argv: list[str]) -> bool:
+    """判断进程命令行是否为运行中的 `acpw acp` 或 `acpw http`。"""
+    if not argv:
+        return False
+    exe = Path(argv[0]).name
+    args: list[str] = []
+    if exe == "acpw":
+        args = argv[1:]
+    elif exe.startswith("python") and len(argv) >= 2:
+        if argv[1] == "-m" and len(argv) >= 3 and argv[2] == "acpw":
+            args = argv[3:]
+        elif Path(argv[1]).name == "acpw":
+            args = argv[2:]
+    else:
+        return False
+    return bool(args and args[0] in ("acp", "http"))
+
+
+def _argv_home(argv: list[str]) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok == "--home" and i + 1 < len(argv):
+            return str(Path(argv[i + 1]).expanduser().resolve())
+        if tok.startswith("--home="):
+            return str(Path(tok.split("=", 1)[1]).expanduser().resolve())
+    return None
+
+
+def _db_disk_usage(db: Path) -> tuple[bool, int, int, int]:
+    """返回 (exists, total_bytes, db_bytes, wal_bytes)。"""
+    if not db.exists():
+        return False, 0, 0, 0
+    db_bytes = db.stat().st_size
+    wal_path = db.with_name(db.name + "-wal")
+    shm_path = db.with_name(db.name + "-shm")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
+    return True, db_bytes + wal_bytes + shm_bytes, db_bytes, wal_bytes
+
+
+def _rss_bar_color(rss_bytes: int, *, is_root: bool) -> str:
+    if is_root:
+        return "36"
+    mb = rss_bytes / (1024 * 1024)
+    if mb >= 600:
+        return "31"
+    if mb >= 300:
+        return "33"
+    return "32"
+
+
+def _status_overview(
+    home: str | None,
+    *,
+    session_id: str | None = None,
+    snapshot: dict[int, _ProcInfo] | None = None,
+) -> int:
+    if session_id is not None:
+        return _sessions(home, show_all=False, session_id=session_id)
+
+    db = _db_path(home)
+    color = _use_color()
+    db_exists, total_bytes, db_bytes, wal_bytes = _db_disk_usage(db)
+    cfg = config_path()
+    backends = load_backends(cfg)
+
+    total_sessions = 0
+    alive_sessions = 0
+    empty_sessions = 0
+    total_msgs = 0
+    backend_counts: Counter[str] = Counter()
+    db_pid_sessions: dict[int, list[str]] = {}
+
+    if db_exists:
+        with Store(db) as store:
+            rows = store.activity()
+            non_empty = store.non_empty_vsids()
+            total_msgs = store.total_messages()
+            for vsid, backend, pid, _ts, _title in rows:
+                total_sessions += 1
+                backend_counts[backend] += 1
+                if vsid not in non_empty:
+                    empty_sessions += 1
+                endpoints = store.session_endpoints(vsid)
+                active_ids = [ep.vsid for ep in endpoints] or [vsid]
+                live_pids: set[int] = set()
+                for ep in endpoints:
+                    if ep.pid > 0 and _alive(ep.pid):
+                        live_pids.add(ep.pid)
+                if pid > 0 and _alive(pid):
+                    live_pids.add(pid)
+                if live_pids:
+                    alive_sessions += 1
+                    display_id = active_ids[0]
+                    for lp in live_pids:
+                        bucket = db_pid_sessions.setdefault(lp, [])
+                        if display_id not in bucket:
+                            bucket.append(display_id)
+
+    # 1) 头部：版本、数据库与配置
+    print(_ansi(f"ACPW {__version__}", "1", color))
+    if db_exists:
+        size_str = _fmt_bytes(total_bytes)
+        if wal_bytes > 0:
+            size_detail = f"({size_str}: db {_fmt_bytes(db_bytes)}, wal {_fmt_bytes(wal_bytes)})"
+        else:
+            size_detail = f"({size_str})"
+    else:
+        size_detail = "(not created yet)"
+    print(f"  {'db':<8}  {_shorten_home(db)}  {_ansi(size_detail, '2', color)}")
+
+    if backends:
+        be_names = ", ".join(b.name for b in backends)
+        be_info = f"({len(backends)} configured: {be_names})"
+    else:
+        be_info = "(none configured)"
+    print(f"  {'config':<8}  {_shorten_home(cfg)}  {_ansi(be_info, '2', color)}")
+
+    # 2) 会话统计与按后端分布图
+    print()
+    exited_sessions = total_sessions - alive_sessions
+    if total_sessions == 0:
+        summary = "0 total"
+    else:
+        parts = [f"{alive_sessions} alive", f"{exited_sessions} exited"]
+        if empty_sessions:
+            parts.append(f"{empty_sessions} empty")
+        if total_msgs:
+            parts.append(f"{total_msgs} msgs")
+        summary = f"{total_sessions} total  ({_ansi(' · '.join(parts), '2', color)})"
+    print(f"{_ansi('Sessions', '1', color)}  {summary}")
+    if backend_counts:
+        ranked = backend_counts.most_common()
+        max_cnt = ranked[0][1]
+        w_be = max(len(name) for name, _ in ranked)
+        w_cnt = max(len(str(cnt)) for _, cnt in ranked)
+        for name, cnt in ranked:
+            bar_col, _ = _bar(cnt, max_cnt, width=12, code="36", color=color)
+            pct = round(cnt / total_sessions * 100)
+            print(f"  {name:<{w_be}}  {bar_col}  {cnt:>{w_cnt}}  {_ansi(f'({pct}%)', '2', color)}")
+
+    # 3) 存活进程树与内存条形图
+    print()
+    proc_map = _read_proc_snapshot() if snapshot is None else snapshot
+    target_home = str((Path(home) if home else default_home()).expanduser().resolve())
+    my_pid = os.getpid()
+
+    root_pids: list[int] = []
+    seen_roots: set[int] = set()
+    for pid in db_pid_sessions:
+        if pid in proc_map:
+            root_pids.append(pid)
+            seen_roots.add(pid)
+    for pid, info in proc_map.items():
+        if pid == my_pid or pid in seen_roots:
+            continue
+        if not _is_acpw_proxy_argv(info.argv):
+            continue
+        p_home = _argv_home(info.argv)
+        if home is not None:
+            if p_home != target_home:
+                continue
+        elif p_home is not None and p_home != target_home:
+            continue
+        root_pids.append(pid)
+        seen_roots.add(pid)
+
+    children_by_ppid: dict[int, list[int]] = {}
+    for pid, info in proc_map.items():
+        if info.ppid > 0 and pid != info.ppid:
+            children_by_ppid.setdefault(info.ppid, []).append(pid)
+
+    def walk_tree(
+        pid: int,
+        line_prefix: str,
+        connector: str,
+        child_base: str,
+        is_root: bool,
+        out_rows: list[tuple[str, str, _ProcInfo, bool]],
+        visited: set[int],
+    ) -> None:
+        if pid in visited or pid not in proc_map:
+            return
+        visited.add(pid)
+        out_rows.append((line_prefix, connector, proc_map[pid], is_root))
+        kids = [k for k in children_by_ppid.get(pid, []) if k != my_pid and k not in seen_roots and k not in visited]
+        kids.sort(key=lambda k: (-proc_map[k].rss_bytes, k))
+        for i, kid in enumerate(kids):
+            is_last = i == len(kids) - 1
+            conn = "└─ " if is_last else "├─ "
+            next_base = child_base + ("   " if is_last else "│  ")
+            walk_tree(kid, child_base, conn, next_base, False, out_rows, visited)
+
+    # 展开每个 acpw 根进程及其子孙进程
+    tree_groups: list[tuple[int, int, list[tuple[str, str, _ProcInfo, bool]]]] = []
+    for rpid in root_pids:
+        rinfo = proc_map[rpid]
+        rows_for_root: list[tuple[str, str, _ProcInfo, bool]] = []
+        walk_tree(rpid, "  ", "", "    ", True, rows_for_root, set())
+        group_rss = sum(item[2].rss_bytes for item in rows_for_root)
+        tree_groups.append((group_rss, rinfo.pid, rows_for_root))
+
+    tree_groups.sort(key=lambda g: (-g[0], g[1]))
+    flat_rows = [row for _, _, group in tree_groups for row in group]
+
+    if not flat_rows:
+        print(f"{_ansi('Processes', '1', color)}  {_ansi('none running', '2', color)}")
+    else:
+        total_rss = sum(r[2].rss_bytes for r in flat_rows)
+        n_roots = len(tree_groups)
+        n_spawned = len(flat_rows) - n_roots
+        proc_meta = f"{n_roots} acpw · {n_spawned} spawned · {_fmt_bytes(total_rss)} RSS"
+        print(f"{_ansi('Processes', '1', color)}  {_ansi(proc_meta, '2', color)}")
+
+        max_rss = max((r[2].rss_bytes for r in flat_rows), default=0)
+        rendered: list[tuple[str, int, str, str, str, str, str]] = []
+        for prefix, connector, info, is_root in flat_rows:
+            cmd_label = _short_cmd(info.argv)
+            if is_root:
+                bullet = _ansi("●", "1;36", color)
+                label_plain = f"{prefix}● {cmd_label}"
+                label_col = f"{prefix}{bullet} {_ansi(cmd_label, '1', color)}"
+            else:
+                label_plain = f"{prefix}{connector}{cmd_label}"
+                label_col = f"{_ansi(prefix + connector, '2', color)}{cmd_label}"
+            rss_text = _fmt_bytes(info.rss_bytes) if info.rss_bytes > 0 else "-"
+            bar_col, _ = _bar(
+                info.rss_bytes,
+                max_rss,
+                width=12,
+                code=_rss_bar_color(info.rss_bytes, is_root=is_root),
+                color=color,
+            )
+            dur_text = _fmt_duration(info.elapsed_sec)
+            pid_text = f"pid {info.pid}"
+            sess_ids = db_pid_sessions.get(info.pid, []) if is_root else []
+            if len(sess_ids) > 3:
+                sess_text = f"({', '.join(sess_ids[:3])}, +{len(sess_ids) - 3})"
+            elif sess_ids:
+                sess_text = f"({', '.join(sess_ids)})"
+            else:
+                sess_text = ""
+            rendered.append((label_col, len(label_plain), rss_text, bar_col, dur_text, pid_text, sess_text))
+
+        w_lbl = max(r[1] for r in rendered)
+        w_rss = max(len(r[2]) for r in rendered)
+        w_dur = max(len(r[4]) for r in rendered)
+        w_pid = max(len(r[5]) for r in rendered)
+        for label_col, label_len, rss_text, bar_col, dur_text, pid_text, sess_text in rendered:
+            rss_col = f"{rss_text:>{w_rss}}"
+            dur_col = _ansi(f"{dur_text:>{w_dur}}", "2", color)
+            pid_col = _ansi(f"{pid_text:<{w_pid}}", "2", color)
+            tail = f"  {_ansi(sess_text, '36', color)}" if sess_text else ""
+            print(f"{_pad(label_col, label_len, w_lbl)}  {rss_col}  {bar_col}  {dur_col}  {pid_col}{tail}")
+
+    print()
+    tip = "Tip: `acpw sessions` (or `acpw ls`) lists sessions; `acpw sessions <id>` shows the ID tree."
+    print(_ansi(tip, "2", color))
     return 0
 
 

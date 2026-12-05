@@ -662,6 +662,10 @@ class Store:
         ).fetchall()
         return {str(row[0]) for row in rows}
 
+    def total_messages(self) -> int:
+        row = self._db.execute("SELECT COUNT(*) FROM messages WHERE role IN ('user', 'assistant')").fetchone()
+        return int(row[0]) if row else 0
+
     def clean_candidates(self) -> list[tuple[str, int, float, bool]]:
         """返回 (vsid, pid, ts, is_empty) 列表，供 clean 按空会话或过期天数筛选。"""
         non_empty = self.non_empty_vsids()
