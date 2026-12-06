@@ -62,8 +62,19 @@ def _fmt_time(ts: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
-def render_markdown(sessions: Sequence[ExportSession], *, user_only: bool = False) -> str:
-    """将一条或多条会话渲染为紧凑、无裁剪的 Markdown 文本。"""
+def _truncate_assistant(text: str, limit: int | None) -> tuple[str, bool]:
+    """按字符数轻量截断 assistant 回复，保留总字符数提示。"""
+    if limit is None or len(text) <= limit:
+        return text, False
+    head = text[:limit].rstrip()
+    note = f"… [truncated, {len(text)} chars total]"
+    return (f"{head}{note}" if head else note), True
+
+
+def render_markdown(
+    sessions: Sequence[ExportSession], *, user_only: bool = False, assistant_chars: int | None = None
+) -> str:
+    """将一条或多条会话渲染为紧凑的 Markdown 文本。"""
     if not sessions:
         return ""
 
@@ -106,41 +117,57 @@ def render_markdown(sessions: Sequence[ExportSession], *, user_only: bool = Fals
                 index += 1
                 text = msg.text.strip()
                 stamp = _fmt_time(msg.ts)
+                tag = f" [{msg.stop_reason}]" if msg.stop_reason and msg.stop_reason != "end_turn" else ""
                 if "\n" in text:
-                    lines.append(f"#{index} [{stamp}]")
+                    lines.append(f"#{index} [{stamp}]{tag}")
                     lines.append(text)
                 else:
-                    lines.append(f"#{index} [{stamp}] {text}")
+                    lines.append(f"#{index} [{stamp}]{tag} {text}")
         else:
+            turns_with_assistant = {m.turn for m in s.messages if m.role == "assistant"}
             for msg in s.messages:
                 index += 1
                 role_label = "User" if msg.role == "user" else "Assistant"
+                show_reason = bool(msg.stop_reason and msg.stop_reason != "end_turn") and (
+                    msg.role == "assistant" or msg.turn not in turns_with_assistant
+                )
+                tag = f" [{msg.stop_reason}]" if show_reason else ""
+                body = msg.text.strip()
+                if msg.role == "assistant":
+                    body, _ = _truncate_assistant(body, assistant_chars)
                 lines.append("")
-                lines.append(f"### #{msg.turn} {role_label} · {_fmt_time(msg.ts)}")
+                lines.append(f"### #{msg.turn} {role_label} · {_fmt_time(msg.ts)}{tag}")
                 lines.append("")
-                lines.append(msg.text.strip())
+                lines.append(body)
 
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_json(sessions: Sequence[ExportSession]) -> str:
-    """将会话历史渲染为结构化 JSON（保留全量原文本与精确时间戳）。"""
+def render_json(sessions: Sequence[ExportSession], *, assistant_chars: int | None = None) -> str:
+    """将会话历史渲染为结构化 JSON（保留精确时间戳与 turn stop_reason）。"""
     index = 0
     payload_sessions: list[dict[str, object]] = []
     for s in sessions:
         msgs: list[dict[str, object]] = []
         for m in s.messages:
             index += 1
-            msgs.append(
-                {
-                    "n": index,
-                    "turn": m.turn,
-                    "role": m.role,
-                    "ts": m.ts,
-                    "time": _fmt_time(m.ts),
-                    "text": m.text,
-                }
-            )
+            text = m.text
+            truncated = False
+            if m.role == "assistant":
+                text, truncated = _truncate_assistant(text, assistant_chars)
+            item: dict[str, object] = {
+                "n": index,
+                "turn": m.turn,
+                "role": m.role,
+                "ts": m.ts,
+                "time": _fmt_time(m.ts),
+                "stop_reason": m.stop_reason,
+                "text": text,
+            }
+            if truncated:
+                item["truncated"] = True
+                item["total_chars"] = len(m.text)
+            msgs.append(item)
         payload_sessions.append(
             {
                 "vsid": s.vsid,
@@ -155,7 +182,13 @@ def render_json(sessions: Sequence[ExportSession]) -> str:
     return json.dumps({"sessions": payload_sessions}, ensure_ascii=False, indent=2) + "\n"
 
 
-def format_export(sessions: Sequence[ExportSession], *, user_only: bool = False, as_json: bool = False) -> str:
+def format_export(
+    sessions: Sequence[ExportSession],
+    *,
+    user_only: bool = False,
+    as_json: bool = False,
+    assistant_chars: int | None = None,
+) -> str:
     if as_json:
-        return render_json(sessions)
-    return render_markdown(sessions, user_only=user_only)
+        return render_json(sessions, assistant_chars=assistant_chars)
+    return render_markdown(sessions, user_only=user_only, assistant_chars=assistant_chars)

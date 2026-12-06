@@ -84,8 +84,9 @@ acpw usage [后端名]           # 查询已配置用量命令的后端配额（
 acpw sessions                # 查看会话列表（别名 `acpw ls`，多 ID 绑定时高亮最后活跃 ID）
 acpw sessions -a             # 查看会话并附带工作目录（cwd）
 acpw sessions acpw-24        # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
-acpw export                  # 导出当前会话（在会话内自动锁死当前会话，普通终端取当前目录最新会话）
-acpw export --user-only      # 仅导出用户原话（带 #n 编号与时间戳，适合复盘或供 Skill 读取）
+acpw export                  # 导出当前会话（在会话内自动锁死当前会话，普通终端取当前目录最新会话；自动标注 cancelled 轮次）
+acpw export --user-only      # 仅导出用户原话（带 #n 编号、时间戳与异常中断标记，适合复盘或供 Skill 读取）
+acpw export --assistant-chars 400  # 保留完整用户原话并将助手回复截断为 400 字，兼顾上下文与体积
 acpw export --all -o all.md  # 导出当前目录全部会话到文件（另支持 --days N / --json / 指定会话 ID）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端

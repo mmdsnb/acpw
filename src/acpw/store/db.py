@@ -33,6 +33,7 @@ class ExportMessage:
     role: str
     text: str
     ts: float
+    stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -561,23 +562,33 @@ class Store:
         if row is None:
             return None
 
-        clauses = ["vsid = ?"]
+        clauses = ["m.vsid = ?"]
         params: list[Any] = [canonical]
         if user_only:
-            clauses.append("role = 'user'")
+            clauses.append("m.role = 'user'")
         else:
-            clauses.append("role IN ('user', 'assistant')")
+            clauses.append("m.role IN ('user', 'assistant')")
         if since_ts is not None:
-            clauses.append("ts >= ?")
+            clauses.append("m.ts >= ?")
             params.append(since_ts)
 
         msg_rows = self._db.execute(
-            f"SELECT id, turn, role, text, ts FROM messages WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            f"SELECT m.id, m.turn, m.role, m.text, m.ts, t.stop_reason"
+            f" FROM messages m"
+            f" LEFT JOIN turns t ON t.vsid = m.vsid AND t.turn = m.turn"
+            f" WHERE {' AND '.join(clauses)} ORDER BY m.id ASC",
             params,
         ).fetchall()
         messages = [
-            ExportMessage(id=int(mid), turn=int(turn), role=str(role), text=str(text), ts=float(ts))
-            for mid, turn, role, text, ts in msg_rows
+            ExportMessage(
+                id=int(mid),
+                turn=int(turn),
+                role=str(role),
+                text=str(text),
+                ts=float(ts),
+                stop_reason=str(stop_reason) if stop_reason is not None else None,
+            )
+            for mid, turn, role, text, ts, stop_reason in msg_rows
         ]
         return ExportSession(
             vsid=str(row[0]),

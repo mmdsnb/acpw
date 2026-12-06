@@ -95,6 +95,7 @@ EXPORT_EXAMPLES = """\
 examples:
   acpw export                                # export current session (inside acpw) or latest in cwd
   acpw export --user-only                    # export user prompts only (#n + timestamp)
+  acpw export --assistant-chars 400          # keep full user prompts, truncate assistant replies to 400 chars
   acpw export acpw-24 -o chat.md             # export a specific session to a file
   acpw export --all --cwd /repo              # export all sessions in a directory
   acpw export --days 7 --json                # export messages from the last 7 days as JSON
@@ -269,6 +270,13 @@ def main(argv: list[str] | None = None) -> int:
         "--user-only",
         action="store_true",
         help="export only user messages (numbered #n with timestamps)",
+    )
+    export.add_argument(
+        "--assistant-chars",
+        type=int,
+        default=None,
+        metavar="N",
+        help="truncate each assistant reply to N characters (default: no truncation)",
     )
     export.add_argument(
         "--days",
@@ -1556,6 +1564,12 @@ def _export(args: argparse.Namespace) -> int:
     if args.days is not None and args.days < 0:
         sys.stderr.write("acpw: --days must be a non-negative integer\n")
         return 2
+    if args.assistant_chars is not None and args.assistant_chars <= 0:
+        sys.stderr.write("acpw: --assistant-chars must be a positive integer\n")
+        return 2
+    if args.assistant_chars is not None and args.user_only:
+        sys.stderr.write("acpw: cannot combine --user-only with --assistant-chars\n")
+        return 2
 
     db = _db_path(args.home)
     if not db.exists():
@@ -1607,7 +1621,9 @@ def _export(args: argparse.Namespace) -> int:
                 sys.stderr.write("acpw: no messages to export\n")
             return 1
 
-    rendered = format_export(exported, user_only=args.user_only, as_json=args.as_json)
+    rendered = format_export(
+        exported, user_only=args.user_only, as_json=args.as_json, assistant_chars=args.assistant_chars
+    )
     if args.output:
         out_path = Path(args.output).expanduser()
         out_path.parent.mkdir(parents=True, exist_ok=True)

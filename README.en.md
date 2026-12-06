@@ -84,8 +84,9 @@ acpw usage [backend]         # Query quota/usage for backends with a usage comma
 acpw sessions                # List sessions (alias: `acpw ls`; highlights most active linked ID)
 acpw sessions -a             # Also show each session's working directory (cwd)
 acpw sessions acpw-24        # Inspect one session and its linked ID tree (canonical or alias)
-acpw export                  # Export current session (auto-detected inside acpw, or latest in cwd)
-acpw export --user-only      # Export only user prompts (#n + timestamp, ideal for reflection/skills)
+acpw export                  # Export current session (auto-detected inside acpw, or latest in cwd; marks cancelled turns)
+acpw export --user-only      # Export only user prompts (#n, timestamp & cancel tags, ideal for reflection/skills)
+acpw export --assistant-chars 400  # Keep full user prompts and truncate assistant replies to 400 chars
 acpw export --all -o all.md  # Export all sessions in cwd to a file (also supports --days N / --json / ID)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend

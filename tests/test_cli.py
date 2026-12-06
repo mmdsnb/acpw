@@ -845,3 +845,87 @@ def test_export_cli_current_pid_cwd_all_and_formats(tmp_path: Path, monkeypatch:
     assert "non-negative" in capsys.readouterr().err
     assert cli.main(["export", "acpw-999", "--home", str(home)]) == 1
     assert "unknown session" in capsys.readouterr().err
+
+
+def test_export_stop_reason_and_assistant_chars(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    """acpw export 透出 turns.stop_reason（突出 cancelled）并支持 --assistant-chars 截断助手回复。"""
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    long_user = "U" * 80
+    long_reply = "A" * 100
+    short_reply = "简短回复"
+
+    with Store(home / "acpw.db") as store:
+        store.add_session("acpw-10", str(proj))
+        # turn 1: 正常结束，含长用户消息和长助手回复
+        store.add_message("acpw-10", 1, "user", long_user)
+        store.add_message("acpw-10", 1, "assistant", long_reply)
+        store.record_turn("acpw-10", 1, "end_turn")
+        # turn 2: 被打断，已有部分助手回复
+        store.add_message("acpw-10", 2, "user", "半途打断的要求")
+        store.add_message("acpw-10", 2, "assistant", short_reply)
+        store.record_turn("acpw-10", 2, "cancelled")
+        # turn 3: 极快打断，尚无助手文本（多行用户消息）
+        store.add_message("acpw-10", 3, "user", "第一行\n第二行被打断")
+        store.record_turn("acpw-10", 3, "cancelled")
+        # turn 4: 无 turns 记录（遗留/进行中）
+        store.add_message("acpw-10", 4, "user", "尚未落 turns")
+        store.touch("acpw-10", "agy", 43001, client_name="codeg")
+
+    monkeypatch.chdir(proj)
+    monkeypatch.setattr("acpw.cli.detect_current_session", lambda *_a, **_kw: None)
+
+    # 1. 完整 Markdown + --assistant-chars 20
+    assert cli.main(["export", "--home", str(home), "--assistant-chars", "20"]) == 0
+    md = capsys.readouterr().out
+    # 正常 end_turn 不加噪音，用户长消息不截断，助手长回复截断，短回复不截断
+    assert "[end_turn]" not in md
+    assert long_user in md
+    assert f"{'A' * 20}… [truncated, 100 chars total]" in md
+    assert long_reply not in md
+    assert short_reply in md
+    # turn 2 有 assistant：仅 Assistant 标题带 [cancelled]，User 标题不重复带
+    assert "### #2 User · " in md
+    assert "### #2 User · " in md and "[cancelled]" not in next(
+        line for line in md.splitlines() if line.startswith("### #2 User · ")
+    )
+    assert any(line.startswith("### #2 Assistant · ") and line.endswith(" [cancelled]") for line in md.splitlines())
+    # turn 3 无 assistant：User 标题带 [cancelled]
+    assert any(line.startswith("### #3 User · ") and line.endswith(" [cancelled]") for line in md.splitlines())
+    # turn 4 无 turns 记录：不带异常标签
+    assert any(line.startswith("### #4 User · ") and not line.endswith("]") for line in md.splitlines())
+
+    # 2. --user-only Markdown 透出 [cancelled]（单行与多行），正常 turn 不带噪音
+    assert cli.main(["export", "--home", str(home), "--user-only"]) == 0
+    user_md = capsys.readouterr().out
+    assert "[end_turn]" not in user_md
+    assert "] [cancelled] 半途打断的要求" in user_md
+    assert any(line.startswith("#3 [") and line.endswith("] [cancelled]") for line in user_md.splitlines())
+    assert "第一行\n第二行被打断" in user_md
+    assert any(line.startswith("#4 [") and line.endswith("] 尚未落 turns") for line in user_md.splitlines())
+
+    # 3. --json + --assistant-chars 20 透出 stop_reason 与截断元信息
+    assert cli.main(["export", "--home", str(home), "--json", "--assistant-chars", "20"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    msgs = payload["sessions"][0]["messages"]
+    assert [m["stop_reason"] for m in msgs] == ["end_turn", "end_turn", "cancelled", "cancelled", "cancelled", None]
+    # turn 1 user 未截断
+    assert msgs[0]["text"] == long_user
+    assert "truncated" not in msgs[0]
+    # turn 1 assistant 被截断
+    assert msgs[1]["text"] == f"{'A' * 20}… [truncated, 100 chars total]"
+    assert msgs[1]["truncated"] is True
+    assert msgs[1]["total_chars"] == 100
+    # turn 2 assistant 未超限，不截断
+    assert msgs[3]["text"] == short_reply
+    assert "truncated" not in msgs[3]
+
+    # 4. 非法参数校验
+    assert cli.main(["export", "--home", str(home), "--assistant-chars", "0"]) == 2
+    assert "positive integer" in capsys.readouterr().err
+    assert cli.main(["export", "--home", str(home), "--assistant-chars", "-10"]) == 2
+    assert "positive integer" in capsys.readouterr().err
+    assert cli.main(["export", "--home", str(home), "--user-only", "--assistant-chars", "50"]) == 2
+    assert "cannot combine" in capsys.readouterr().err
