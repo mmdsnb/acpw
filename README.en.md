@@ -34,22 +34,25 @@ uv tool install git+https://github.com/mmdsnb/acpw   # install from GitHub sourc
 ### 1. Add backends
 
 ```bash
-acpw backend add opencode opencode acp
-acpw backend add qoder qoder --acp
-acpw backend add -x http://localhost:7890 agy agy acp           # set proxy for this backend only (`-x 7890` works too)
-acpw backend add -e KEY=VAL opencode opencode acp              # inject extra env vars (repeatable `-e`)
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"     # [Experimental] remote backend: bridges local fs/shell
+acpw backend add                                                # interactive wizard (add or edit, checks before saving)
+acpw backend add opencode -c "opencode acp"
+acpw backend add qoder -c "qoder --acp"
+acpw backend add agy -c "agy acp" -x http://127.0.0.1:7890 -u "agy usage"
+                                                                # set proxy (`-x 7890` works too) and optional quota command (`-u`, runs via sh -c)
+acpw backend add opencode -c "opencode acp" -e KEY=VAL          # inject extra env vars (repeatable `-e`)
+acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
+                                                                # [Experimental] remote backend: bridges local fs/shell
 ```
 
-> `-r` is **experimental** and intended only when an agent cannot run locally (if you only need network proxying, run the agent locally with `HTTPS_PROXY` instead). Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically. Under `-r`, client-injected `stdio` MCP servers and the agent's built-in tools still run on the remote host.
+> `-r` is **experimental** and intended only when an agent cannot run locally (if you only need network proxying, run the agent locally with `-x` instead). Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically. Under `-r`, client-injected `stdio` MCP servers and the agent's built-in tools still run on the remote host.
 
 ### 2. Check (optional)
 
+Interactive `acpw backend add` checks connectivity before saving; you can also re-check configured backends anytime:
+
 ```bash
-acpw check opencode                                  # verify a configured backend (inherits its proxy/env)
-acpw check -x 7890 agy acp                           # probe a raw command with a proxy
-acpw check -r agy                                    # verify a remote backend + local bridge
-acpw check -r ssh user@host "bash -lc 'agy acp'"     # test a remote command before adding it
+acpw check                                           # check all configured backends (inherits proxy/env)
+acpw check opencode                                  # check one configured backend
 ```
 
 ### 3. Connect your ACP client
@@ -70,11 +73,13 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 | `/acpw:rename <new title>` | Rename the current session and sync the title to the client |
 | `/acpw:retry` | Roll back the last turn in context and resend the last user message |
 | `/acpw:sync [all\|id\|index]` | List sessions or bind the current session to an existing one across clients (e.g. Toad ⇄ Zed) |
+| `/acpw:usage [backend\|all]` | Show current session context usage and run the backend's `usage_cmd` with its proxy/env |
 
 ## CLI
 
 ```bash
 acpw status                  # Runtime overview (memory bars, spawned backends, sessions, DB size)
+acpw usage [backend]         # Query quota/usage for backends with a usage command (inherits proxy/env)
 acpw sessions                # List sessions (alias: `acpw ls`; highlights most active linked ID)
 acpw sessions -a             # Also show each session's working directory (cwd)
 acpw sessions acpw-24        # Inspect one session and its linked ID tree (canonical or alias)
@@ -115,6 +120,7 @@ flowchart LR
 | `ACPW_HANDOFF_MAX_CHARS` | Max characters of history injected on handoff | `120000` |
 | `ACPW_LOAD_MAX_TURNS` | Recent turns replayed to client on `session/load` (`0` for all) | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | Timeout (seconds) for bridged local tool calls | `25` |
+| `ACPW_USAGE_TIMEOUT` | Timeout (seconds) for `acpw usage` / `/acpw:usage` commands | `20` |
 
 Backend API keys and environment variables are passed through untouched. One `acpw` process runs one active backend at a time; switching is user-initiated.
 

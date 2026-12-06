@@ -62,6 +62,8 @@ from acp.schema import (
     ToolCallProgress,
     ToolCallStart,
     UnstructuredCommandInput,
+    Usage,
+    UsageUpdate,
     UserMessageChunk,
 )
 
@@ -73,6 +75,7 @@ from acpw.log import log
 from acpw.models import dump_model, join_model, model_option, probe_models, release_session, split_model
 from acpw.proxy.backend import BackendProcess
 from acpw.store import Store
+from acpw.usage import run_usage_command
 
 HANDOFF_HEADER = (
     "你正在接续一个被中断或切换后端的会话。下面是此前的对话上下文，"
@@ -134,6 +137,11 @@ ACPW_SYNC_COMMAND = AvailableCommand(
     ),
     input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[all | session_id | index | keyword]")),
 )
+ACPW_USAGE_COMMAND = AvailableCommand(
+    name="acpw:usage",
+    description="查看当前会话上下文用量及后端配额（用法: /acpw:usage [后端名 | all]）",
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[backend | all]")),
+)
 ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_STATUS_COMMAND,
     ACPW_MODEL_COMMAND,
@@ -141,6 +149,7 @@ ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_RENAME_COMMAND,
     ACPW_RETRY_COMMAND,
     ACPW_SYNC_COMMAND,
+    ACPW_USAGE_COMMAND,
 )
 _ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
 _CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
@@ -186,6 +195,8 @@ class _Session:
     assistant_buf: list[str] = field(default_factory=list)
     pending_break: bool = False
     last_sync_list: list[str] = field(default_factory=list)
+    last_usage: UsageUpdate | None = None
+    last_prompt_usage: Usage | None = None
 
     def __post_init__(self) -> None:
         if not self.canonical_vsid:
@@ -575,6 +586,8 @@ class ProxyAgent:
             sess.busy = False
 
         self._flush_assistant(sess)
+        if resp.usage is not None:
+            sess.last_prompt_usage = resp.usage
         self._store.record_turn(canonical, turn, resp.stop_reason)
         self._touch(session_id)
         return resp
@@ -797,6 +810,9 @@ class ProxyAgent:
                 if sess.yolo and not _has_native_yolo_session(sess):
                     return  # 代理层 YOLO 生效期间，不让后端的默认模式回推覆盖前端显示
 
+        elif isinstance(update, UsageUpdate):
+            if sess is not None and (update.used > 0 or update.size > 0):
+                sess.last_usage = update
         elif isinstance(update, (ToolCallStart, ToolCallProgress)):
             if sess is not None and sess.assistant_buf:
                 sess.pending_break = True
@@ -991,6 +1007,8 @@ class ProxyAgent:
             return await self._handle_status_command(session_id, arg)
         if cmd == "sync":
             return await self._handle_sync_command(session_id, arg)
+        if cmd == "usage":
+            return await self._handle_usage_command(session_id, arg)
         if arg and not _CMD_ARG_TOKEN_RE.match(arg):
             return False
         names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
@@ -1258,6 +1276,68 @@ class ProxyAgent:
             f"- **轮次**: {turns_text}",
             f"- **目录**: `{sess.cwd}`",
         ]
+        await self._notify(session_id, "\n".join(lines))
+        return True
+
+    async def _handle_usage_command(self, session_id: str, arg: str) -> bool:
+        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
+            return False
+        sess = self._get_session(session_id)
+        lines = _format_session_usage(sess)
+
+        targets: list[Backend] = []
+        if not arg:
+            current = self._backends.get(self._name)
+            if current is not None and current.usage_cmd:
+                targets = [current]
+            else:
+                lines.append(
+                    f"- **后端配额（`{self._name}`）**: 未配置用量查询命令（可在终端运行 `acpw backend add` 配置）"
+                )
+                others = [b.name for b in self._backends.values() if b.usage_cmd]
+                if others:
+                    other_tags = "、".join(f"`{n}`" for n in others)
+                    lines.append(
+                        f"- **已配置用量查询的后端**: {other_tags}"
+                        f"（可发送 `/acpw:usage {others[0]}` 或 `/acpw:usage all`）"
+                    )
+        elif arg.lower() == "all":
+            targets = [b for b in self._backends.values() if b.usage_cmd]
+            if not targets:
+                lines.append("- **后端配额**: 尚无后端配置用量查询命令（可在终端运行 `acpw backend add` 配置）")
+        else:
+            matched: Backend | None = self._backends.get(arg)
+            if matched is None:
+                ql = arg.lower()
+                ci = [b for b in self._backends.values() if b.name.lower() == ql]
+                matched = ci[0] if len(ci) == 1 else None
+            if matched is None:
+                avail = "、".join(f"`{n}`" for n in self._backends)
+                await self._notify(
+                    session_id,
+                    f"未找到后端: `{arg}`（可用后端: {avail}；查看全部已配置后端请用 `/acpw:usage all`）",
+                )
+                return True
+            if matched.usage_cmd:
+                targets = [matched]
+            else:
+                lines.append(
+                    f"- **后端配额（`{matched.name}`）**: 未配置用量查询命令（可在终端运行 `acpw backend add` 配置）"
+                )
+
+        if targets:
+            results = await asyncio.gather(*(run_usage_command(b, cwd=sess.cwd) for b in targets))
+            for res in results:
+                lines.append(f"\n### {res.backend}（`{res.cmd}`）\n")
+                if res.ok:
+                    if res.output:
+                        fence = "````" if "```" in res.output else "```"
+                        lines.append(f"{fence}text\n{res.output}\n{fence}")
+                    else:
+                        lines.append("(无输出)")
+                else:
+                    lines.append(f"查询失败：{res.error or '命令执行失败'}")
+
         await self._notify(session_id, "\n".join(lines))
         return True
 
@@ -2165,6 +2245,8 @@ class ProxyAgent:
                 sess.native_modes = created.modes
                 sess.native_config_options = list(native)
                 sess.needs_rebuild = False
+                sess.last_usage = None
+                sess.last_prompt_usage = None
                 self._store.set_model_choice(canonical, target_name, raw_model)
                 self._store.set_setting("last_backend", target_name)
                 self._touch(vsid, backend=target_name)
@@ -2527,3 +2609,26 @@ def _format_interrupt_notice(reason: str) -> str:
         return f"\n\n后端请求超时（{detail}），本轮已取消。文件改动已保留，重新发送即可。"
     suffix = f"（{detail}，可能是进程退出、断连或额度耗尽）" if detail else "（可能是额度耗尽或进程退出）"
     return f"\n\n后端已中断{suffix}，本轮已取消。文件改动已保留，重新发送即可。"
+
+
+def _format_session_usage(sess: _Session) -> list[str]:
+    lines: list[str] = []
+    if sess.last_usage is not None:
+        used = sess.last_usage.used
+        size = sess.last_usage.size
+        pct = f" ({used / size * 100:.1f}%)" if size > 0 else ""
+        ctx = f"`{used:,} / {size:,}` tokens{pct}" if size > 0 else f"`{used:,}` tokens"
+        if sess.last_usage.cost is not None:
+            ctx += f" · 费用 `{sess.last_usage.cost.amount:g} {sess.last_usage.cost.currency}`"
+        lines.append(f"- **当前会话上下文**: {ctx}")
+    if sess.last_prompt_usage is not None:
+        u = sess.last_prompt_usage
+        details = [f"输入 `{u.input_tokens:,}`", f"输出 `{u.output_tokens:,}`"]
+        if u.thought_tokens:
+            details.append(f"思考 `{u.thought_tokens:,}`")
+        if u.cached_read_tokens:
+            details.append(f"缓存读取 `{u.cached_read_tokens:,}`")
+        lines.append(f"- **最近一轮 Token**: 总计 `{u.total_tokens:,}`（{' / '.join(details)}）")
+    if not lines:
+        lines.append("- **当前会话上下文**: 后端尚未上报")
+    return lines

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -27,6 +28,7 @@ class Backend:
     bridge: BridgeConfig | None = None
     proxy: str | None = None
     env: dict[str, str] = field(default_factory=dict)
+    usage_cmd: str | None = None
 
 
 def normalize_proxy(raw: str) -> str:
@@ -123,7 +125,17 @@ def load_backends(path: Path) -> list[Backend]:
         proxy = str(raw_proxy).strip() if raw_proxy is not None and str(raw_proxy).strip() else None
         raw_env = b.get("env")
         env = {str(k): str(v) for k, v in raw_env.items()} if isinstance(raw_env, dict) else {}
-        backends.append(Backend(name=b["name"], cmd=list(b["cmd"]), bridge=bridge, proxy=proxy, env=env))
+        raw_usage = b.get("usage_cmd")
+        if isinstance(raw_usage, str) and raw_usage.strip():
+            usage_cmd: str | None = raw_usage.strip()
+        elif isinstance(raw_usage, list):
+            parts = [str(x) for x in raw_usage if str(x)]
+            usage_cmd = shlex.join(parts) if parts else None
+        else:
+            usage_cmd = None
+        backends.append(
+            Backend(name=b["name"], cmd=list(b["cmd"]), bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
+        )
     return backends
 
 
@@ -138,6 +150,8 @@ def save_backends(path: Path, backends: list[Backend]) -> None:
         if b.env:
             env_parts = [f"{json.dumps(k)} = {json.dumps(v)}" for k, v in b.env.items()]
             lines.append("env = { " + ", ".join(env_parts) + " }")
+        if b.usage_cmd:
+            lines.append(f"usage_cmd = {json.dumps(b.usage_cmd)}")
         if b.bridge is not None:
             parts = [f"name = {json.dumps(b.bridge.name)}", f"host = {json.dumps(b.bridge.host)}"]
             if b.bridge.options:

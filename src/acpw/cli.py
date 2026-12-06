@@ -32,11 +32,14 @@ from acpw.config import (
 from acpw.log import log
 from acpw.proxy import ProxyAgent
 from acpw.store import SessionEndpoint, Store, default_home
+from acpw.usage import UsageResult, run_usage_command
 
 MAIN_EXAMPLES = """\
 examples:
-  acpw backend add opencode opencode acp     # register a backend (name + command)
-  acpw check opencode                        # verify it speaks ACP
+  acpw backend add                           # interactive wizard to add/edit a backend
+  acpw backend add opencode -c "opencode acp"
+  acpw check                                 # verify configured backends speak ACP
+  acpw usage                                 # query quota/usage for configured backends
   acpw acp                                   # run the proxy over stdio
   acpw http --port 8000                      # or over Streamable HTTP
   acpw status                                # runtime overview (processes, memory, db)
@@ -47,40 +50,43 @@ examples:
 
 BACKEND_EXAMPLES = """\
 examples:
-  acpw backend add opencode opencode acp     # name + command, passed through as-is
-  acpw backend add qoder qoder --acp
-  acpw backend add "opencode acp"            # name derived from the executable
+  acpw backend add                           # interactive wizard (TTY, checks before saving)
+  acpw backend add opencode -c "opencode acp"
+  acpw backend add qoder -c "qoder --acp"
+  acpw backend add agy -c "agy acp" -x 7890 -u "agy usage"
   acpw backend list
   acpw backend remove qoder
 """
 
 ADD_EXAMPLES = """\
 examples:
-  acpw backend add opencode opencode acp
-  acpw backend add qoder qoder --acp
-  acpw backend add "opencode acp"            # derive the name from the executable
-  acpw backend add -x http://localhost:7890 agy agy acp
+  acpw backend add                           # interactive wizard (add or edit, checks before saving)
+  acpw backend add opencode -c "opencode acp"
+  acpw backend add qoder -c "qoder --acp"
+  acpw backend add agy -c "agy acp" -x http://127.0.0.1:7890
                                              # set HTTP/SOCKS proxy just for this backend
                                              # (shorthand like `-x 7890` also works)
-  acpw backend add -e DEBUG=1 opencode opencode acp
+  acpw backend add agy -c "agy acp" -x 7890 -u "agy usage"
+                                             # also configure a quota/usage shell command (sh -c)
+                                             # (inherits this backend's proxy and env)
+  acpw backend add opencode -c "opencode acp" -e DEBUG=1
                                              # set extra env vars (repeatable)
-  acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"
-                                             # remote backend: remote command as ONE argv
-                                             # (ssh does not re-quote); also bridges this
-                                             # machine's fs/shell via an ssh -R tunnel
+  acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
+                                             # remote backend: also bridges this machine's
+                                             # fs/shell via an ssh -R tunnel
+"""
+
+USAGE_EXAMPLES = """\
+examples:
+  acpw usage                                 # query all backends with a usage command
+  acpw usage agy                             # query one backend (uses its proxy/env)
 """
 
 CHECK_EXAMPLES = """\
 examples:
-  acpw check opencode                        # a configured backend, by name (uses its proxy/env)
-  acpw check opencode acp                    # a raw command, args passed through as-is
-  acpw check qoder --acp                     # backend flags pass through untouched
-  acpw check -x http://localhost:7890 agy acp
-                                             # probe with an HTTP/SOCKS proxy (or `-x 7890`)
-  acpw check --no-proxy agy                  # ignore configured and inherited proxy vars
-  acpw check --cwd /repo qoder --acp         # check options must come before the command
-  acpw check -r agy                          # remote backend: also verify the fs/shell bridge
-  acpw check -r ssh user@host "bash -lc 'agy acp'"
+  acpw check                                 # check all configured backends
+  acpw check agy                             # check one configured backend
+  acpw check --cwd /repo qoder               # probe in a specific working directory
 """
 
 
@@ -119,6 +125,19 @@ def main(argv: list[str] | None = None) -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     badd.add_argument(
+        "name",
+        nargs="?",
+        default=None,
+        help="backend name (omit all arguments in a TTY for the interactive wizard)",
+    )
+    badd.add_argument(
+        "-c",
+        "--cmd",
+        default=None,
+        metavar="CMD",
+        help="launch command string (required in non-interactive mode, e.g. 'agy acp')",
+    )
+    badd.add_argument(
         "-r",
         "--remote",
         action="store_true",
@@ -130,7 +149,7 @@ def main(argv: list[str] | None = None) -> int:
         "--proxy",
         default=None,
         metavar="URL",
-        help="HTTP/SOCKS proxy URL for this backend (e.g. http://localhost:7890 or 7890)",
+        help="HTTP/SOCKS proxy URL for this backend (e.g. http://127.0.0.1:7890 or 7890)",
     )
     badd.add_argument(
         "-e",
@@ -141,11 +160,11 @@ def main(argv: list[str] | None = None) -> int:
         help="extra environment variable for this backend (repeatable)",
     )
     badd.add_argument(
-        "rest",
-        nargs=argparse.REMAINDER,
-        metavar="NAME [COMMAND [ARGS...]]",
-        help="backend name followed by its launch command (passed through as-is); "
-        "a single quoted command string derives the name from the executable",
+        "-u",
+        "--usage",
+        default=None,
+        metavar="CMD",
+        help="optional shell command to query quota/usage (executed via sh -c, e.g. 'agy usage')",
     )
     brm = bsub.add_parser("remove", help="remove a backend")
     brm.add_argument("name")
@@ -188,45 +207,29 @@ def main(argv: list[str] | None = None) -> int:
 
     check = sub.add_parser(
         "check",
-        help="check whether a command can serve as an ACP backend",
+        help="check whether configured backends can serve as ACP agents",
         epilog=CHECK_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     check.add_argument(
-        "-r",
-        "--remote",
-        action="store_true",
-        help="also start the fs/shell bridge and pass it to session/new "
-        "(uses the backend's configured bridge, or infers it from `ssh ...`)",
-    )
-    proxy_grp = check.add_mutually_exclusive_group()
-    proxy_grp.add_argument(
-        "-x",
-        "--proxy",
+        "backend",
+        nargs="?",
         default=None,
-        metavar="URL",
-        help="HTTP/SOCKS proxy URL for the probe (overrides configured proxy)",
-    )
-    proxy_grp.add_argument(
-        "--no-proxy",
-        action="store_true",
-        help="ignore configured and inherited proxy variables for this probe",
-    )
-    check.add_argument(
-        "-e",
-        "--env",
-        action="append",
-        default=[],
-        metavar="KEY=VAL",
-        help="extra environment variable for the probe (repeatable)",
+        help="backend name (default: all configured backends)",
     )
     check.add_argument("--cwd", default=".", help="working directory for the probe session (default: current dir)")
-    check.add_argument(
-        "target",
-        nargs=argparse.REMAINDER,
-        metavar="TARGET",
-        help="configured backend name, or a launch command with arguments; "
-        "check's own options (-r, -x, --no-proxy, -e, --cwd) must come before it",
+
+    usage = sub.add_parser(
+        "usage",
+        help="query quota/usage for configured backends",
+        epilog=USAGE_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    usage.add_argument(
+        "backend",
+        nargs="?",
+        default=None,
+        help="backend name (default: all backends with a usage command configured)",
     )
 
     args = parser.parse_args(argv)
@@ -238,6 +241,8 @@ def main(argv: list[str] | None = None) -> int:
         return _backend(args)
     if args.command == "check":
         return _check(args)
+    if args.command == "usage":
+        return _usage(args)
     if args.command == "clean":
         return _clean(args)
     if args.command in ("sessions", "ls"):
@@ -341,7 +346,7 @@ def _http(args: argparse.Namespace) -> int:
 
 def _pick_backend(backends: list[Backend], explicit: str | None, last: str | None) -> Backend:
     if not backends:
-        raise SystemExit("no backends configured. Run: acpw backend add <name> <command...>")
+        raise SystemExit("no backends configured. Run: acpw backend add")
     names = [b.name for b in backends]
     want = explicit or last
     if want:
@@ -353,19 +358,14 @@ def _pick_backend(backends: list[Backend], explicit: str | None, last: str | Non
     return backends[0]
 
 
-def _parse_backend_args(rest: list[str]) -> tuple[str, list[str]]:
-    if rest[:1] == ["--"]:
-        rest = rest[1:]
-    if not rest:
-        raise SystemExit(
-            "usage: acpw backend add NAME COMMAND [ARGS...]\n       e.g. acpw backend add opencode opencode acp"
-        )
-    if len(rest) > 1:
-        return rest[0], rest[1:]
-    cmd = shlex.split(rest[0])
+def _parse_launch_cmd(raw: str) -> list[str]:
+    try:
+        cmd = shlex.split(raw)
+    except ValueError as exc:
+        raise SystemExit(f"invalid launch command: {exc}") from exc
     if not cmd:
-        raise SystemExit("backend command is empty")
-    return Path(cmd[0]).name, cmd
+        raise SystemExit("backend launch command is empty")
+    return cmd
 
 
 _SSH_VALUED = {
@@ -414,87 +414,215 @@ def _parse_env_list(items: list[str]) -> dict[str, str]:
     return parsed
 
 
-def _find_backend(tokens: list[str]) -> Backend | None:
-    if len(tokens) == 1:
-        token = tokens[0]
-        for backend in load_backends(config_path()):
-            if backend.name == token:
-                return backend
-    return None
+def _backend_add_interactive(backends: list[Backend]) -> Backend | None:
+    """TTY 无参运行 `acpw backend add` 时的交互向导；输入已有后端名时带出旧值，并在保存前自动探活。"""
+    if backends:
+        print(f"Configured backends: {', '.join(b.name for b in backends)}")
+    try:
+        while True:
+            name = input("Backend name (e.g. agy, opencode): ").strip()
+            if not name:
+                print("  name is required")
+                continue
+            if "/" in name or any(ch.isspace() for ch in name):
+                print('  name must not contain "/" or whitespace')
+                continue
+            break
+
+        draft = next((b for b in backends if b.name == name), None)
+        if draft is not None:
+            print(f"Updating existing backend '{name}' (Enter keeps current, '-' clears optional fields).")
+
+        while True:
+            cmd_default = shlex.join(draft.cmd) if draft is not None else ""
+            while True:
+                prompt = f"Launch command [{cmd_default}]: " if cmd_default else "Launch command (e.g. agy acp): "
+                raw_cmd = input(prompt).strip()
+                if not raw_cmd:
+                    if draft is not None:
+                        cmd = list(draft.cmd)
+                        break
+                    print("  launch command is required")
+                    continue
+                try:
+                    cmd = shlex.split(raw_cmd)
+                except ValueError as exc:
+                    print(f"  invalid command syntax: {exc}")
+                    continue
+                if not cmd:
+                    print("  launch command is required")
+                    continue
+                break
+
+            proxy_default = draft.proxy if draft is not None else None
+            while True:
+                prompt = (
+                    f"Proxy [{proxy_default}]: "
+                    if proxy_default
+                    else "Proxy (optional, e.g. 7890 or http://127.0.0.1:7890): "
+                )
+                raw_proxy = input(prompt).strip()
+                if not raw_proxy:
+                    proxy = proxy_default
+                    break
+                if raw_proxy == "-":
+                    proxy = None
+                    break
+                try:
+                    proxy = normalize_proxy(raw_proxy)
+                    break
+                except ValueError as exc:
+                    print(f"  {exc}")
+
+            env_default = dict(draft.env) if draft is not None else {}
+            env_default_str = shlex.join(f"{k}={v}" for k, v in env_default.items()) if env_default else ""
+            while True:
+                prompt = (
+                    f"Extra env [{env_default_str}]: "
+                    if env_default_str
+                    else "Extra env (optional, KEY=VAL space-separated): "
+                )
+                raw_env = input(prompt).strip()
+                if not raw_env:
+                    env = env_default
+                    break
+                if raw_env == "-":
+                    env = {}
+                    break
+                try:
+                    tokens = shlex.split(raw_env)
+                    parsed_env: dict[str, str] = {}
+                    for token in tokens:
+                        key, val = parse_env_item(token)
+                        parsed_env[key] = val
+                    env = parsed_env
+                    break
+                except ValueError as exc:
+                    print(f"  {exc}")
+
+            usage_default = draft.usage_cmd if draft is not None else None
+            prompt = (
+                f"Usage command [{usage_default}]: "
+                if usage_default
+                else "Usage command (optional shell cmd, e.g. agy usage): "
+            )
+            raw_usage = input(prompt).strip()
+            if not raw_usage:
+                usage_cmd = usage_default
+            elif raw_usage == "-":
+                usage_cmd = None
+            else:
+                usage_cmd = raw_usage
+
+            bridge: BridgeConfig | None = None
+            ssh_conn = _ssh_conn(cmd)
+            if ssh_conn is not None:
+                default_remote = draft is not None and draft.bridge is not None
+                yn = "Y/n" if default_remote else "y/N"
+                while True:
+                    raw_remote = input(f"Enable experimental ssh -R fs/shell bridge? [{yn}]: ").strip().lower()
+                    if not raw_remote:
+                        use_remote = default_remote
+                        break
+                    if raw_remote in ("y", "yes"):
+                        use_remote = True
+                        break
+                    if raw_remote in ("n", "no"):
+                        use_remote = False
+                        break
+                    print("  please answer y or n")
+                if use_remote:
+                    host, options = ssh_conn
+                    bridge = BridgeConfig(name="front", host=host, options=options)
+
+            candidate = Backend(name=name, cmd=cmd, bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
+            print(f"Checking {name}...")
+            if _check_backend(candidate):
+                return candidate
+
+            while True:
+                action = input("Check failed. [e]dit / [s]ave anyway / [c]ancel [e]: ").strip().lower()
+                if action in ("", "e", "edit"):
+                    draft = candidate
+                    break
+                if action in ("s", "save", "y", "yes"):
+                    return candidate
+                if action in ("c", "cancel", "n", "no"):
+                    print("cancelled")
+                    return None
+                print("  please enter e, s, or c")
+    except (KeyboardInterrupt, EOFError):
+        print("\ncancelled")
+        return None
 
 
-def _resolve_cmd(tokens: list[str], configured: Backend | None) -> list[str]:
-    if configured is not None:
-        return configured.cmd
-    if len(tokens) == 1:
-        cmd = shlex.split(tokens[0])
-        if not cmd:
-            raise SystemExit("backend command is empty")
-        return cmd
-    return tokens
-
-
-def _check_bridge(configured: Backend | None, cmd: list[str]) -> Bridge:
-    if configured is not None and configured.bridge is not None:
-        return Bridge(configured.bridge)
-    conn = _ssh_conn(cmd)
-    if conn is None:
-        raise SystemExit(
-            "-r needs an ssh command like `ssh [OPTIONS] HOST ...`, "
-            "or a configured backend that already has a bridge"
-        )
-    host, options = conn
-    return Bridge(BridgeConfig(name="front", host=host, options=options))
+def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> bool:
+    """对单个后端执行 ACP 探活并打印检查结果，返回是否可用。"""
+    bridge = Bridge(backend.bridge) if backend.bridge is not None else None
+    env = build_backend_env(backend)
+    report = asyncio.run(check_command(backend.cmd, cwd=cwd, bridge=bridge, env=env))
+    if backend.proxy:
+        print(f"{indent}✓ proxy: {backend.proxy}")
+    if backend.env:
+        print(f"{indent}✓ env: {', '.join(backend.env)}")
+    if report.agent:
+        print(f"{indent}✓ handshake: {report.agent}, protocol v{report.protocol_version}")
+    if report.session_id:
+        print(f"{indent}✓ session/new: {report.session_id}")
+        if report.has_model_option:
+            print(f"{indent}✓ model picker: {report.model_count} models")
+        else:
+            print(
+                f"{indent}- model picker: no category=model option; "
+                "model switching unavailable (single backend still works)"
+            )
+        if report.can_delete:
+            print(f"{indent}✓ session/delete: supported (probe session removed)")
+        elif report.can_close:
+            print(
+                f"{indent}- session/delete: unsupported; session/close used "
+                "(probe may linger on backend storage; harmless)"
+            )
+        else:
+            print(f"{indent}- session/delete: unsupported (probe session may linger; harmless)")
+        if report.bridge is not None and report.bridge.startswith("up"):
+            print(f"{indent}✓ bridge: {report.bridge}")
+        elif report.bridge is not None:
+            print(f"{indent}- bridge: {report.bridge} (session created without it)")
+    if report.ok:
+        print(f"{indent}verdict: usable as an ACP backend")
+        return True
+    print(f"{indent}✗ error: {report.error}")
+    if report.kind == "protocol":
+        print(f'{indent}  hint: a backend must speak ACP on stdin/stdout, e.g. "opencode acp"')
+    elif report.kind == "timeout":
+        print(f"{indent}  hint: the command started but never answered the ACP handshake; is it really an ACP agent?")
+    print(f"{indent}verdict: not usable as an ACP backend")
+    return False
 
 
 def _check(args: argparse.Namespace) -> int:
-    tokens = args.target
-    if tokens[:1] == ["--"]:
-        tokens = tokens[1:]
-    if not tokens:
-        raise SystemExit("usage: acpw check TARGET [ARGS...]")
-    configured = _find_backend(tokens)
-    cmd = _resolve_cmd(tokens, configured)
-    bridge = _check_bridge(configured, cmd) if args.remote else None
-    proxy = None if args.no_proxy else (_parse_proxy(args.proxy) or (configured.proxy if configured else None))
-    extra_env = _parse_env_list(args.env)
-    env = build_backend_env(configured, proxy=proxy, extra_env=extra_env, clear_proxy=args.no_proxy)
-    report = asyncio.run(check_command(cmd, cwd=args.cwd, bridge=bridge, env=env))
-    if proxy:
-        print(f"✓ proxy: {proxy}")
-    elif args.no_proxy:
-        print("- proxy: disabled (--no-proxy)")
-    env_keys = list({**(configured.env if configured else {}), **extra_env})
-    if env_keys:
-        print(f"✓ env: {', '.join(env_keys)}")
-    if report.agent:
-        print(f"✓ handshake: {report.agent}, protocol v{report.protocol_version}")
-    if report.session_id:
-        print(f"✓ session/new: {report.session_id}")
-        if report.has_model_option:
-            print(f"✓ model picker: {report.model_count} models")
-        else:
-            print("- model picker: no category=model option; model switching unavailable (single backend still works)")
-        if report.can_delete:
-            print("✓ session/delete: supported (probe session removed)")
-        elif report.can_close:
-            print("- session/delete: unsupported; session/close used (probe may linger on backend storage; harmless)")
-        else:
-            print("- session/delete: unsupported (probe session may linger; harmless)")
-        if report.bridge is not None and report.bridge.startswith("up"):
-            print(f"✓ bridge: {report.bridge}")
-        elif report.bridge is not None:
-            print(f"- bridge: {report.bridge} (session created without it)")
-    if report.ok:
-        print("verdict: usable as an ACP backend")
-        return 0
-    print(f"✗ error: {report.error}")
-    if report.kind == "protocol":
-        print('  hint: a backend must speak ACP on stdin/stdout, e.g. "opencode acp"')
-    elif report.kind == "timeout":
-        print("  hint: the command started but never answered the ACP handshake; is it really an ACP agent?")
-    print("verdict: not usable as an ACP backend")
-    return 1
+    backends = load_backends(config_path())
+    if not backends:
+        raise SystemExit("no backends configured. Run: acpw backend add")
+
+    if args.backend:
+        target = _find_backend_by_name(backends, args.backend)
+        if target is None:
+            names = ", ".join(b.name for b in backends)
+            raise SystemExit(f"unknown backend {args.backend}. Available: {names}")
+        return 0 if _check_backend(target, cwd=args.cwd) else 1
+
+    color = _use_color()
+    all_ok = True
+    for idx, backend in enumerate(backends):
+        if idx > 0:
+            print()
+        header_cmd = _ansi(f"({shlex.join(backend.cmd)})", "2", color)
+        print(f"{_ansi('●', '36', color)} {_ansi(backend.name, '1;36', color)}  {header_cmd}")
+        if not _check_backend(backend, cwd=args.cwd, indent="  "):
+            all_ok = False
+    return 0 if all_ok else 1
 
 
 def _backend(args: argparse.Namespace) -> int:
@@ -519,42 +647,66 @@ def _backend(args: argparse.Namespace) -> int:
             if b.env:
                 pairs = ", ".join(f"{k}={v}" for k, v in b.env.items())
                 print(f"{'':<{width}}  env: {pairs}")
+            if b.usage_cmd:
+                print(f"{'':<{width}}  usage: {b.usage_cmd}")
             if b.bridge is not None:
                 print(f"{'':<{width}}  bridge: MCP {b.bridge.name} -> {b.bridge.host} (this machine's fs/shell)")
         return 0
     if args.action == "add":
-        name, cmd = _parse_backend_args(args.rest)
-        if "/" in name:
-            raise SystemExit('backend name must not contain "/" (it separates backend and model)')
-        proxy = _parse_proxy(args.proxy)
-        env = _parse_env_list(args.env)
-        bridge = None
-        if args.remote:
-            conn = _ssh_conn(cmd)
-            if conn is None:
+        no_args = (
+            args.name is None
+            and args.cmd is None
+            and not args.remote
+            and args.proxy is None
+            and not args.env
+            and args.usage is None
+        )
+        if no_args and getattr(sys.stdin, "isatty", lambda: False)():
+            entry = _backend_add_interactive(backends)
+            if entry is None:
+                return 130
+        else:
+            if args.name is None or args.cmd is None:
                 raise SystemExit(
-                    "-r infers the ssh connection from a command like `ssh HOST ...`; "
-                    "for other launchers add `bridge = { host = ... }` to config.toml by hand"
+                    "usage: acpw backend add NAME -c CMD [-x URL] [-e KEY=VAL] [-u CMD] [-r]\n"
+                    '       e.g. acpw backend add opencode -c "opencode acp"'
                 )
-            host, options = conn
-            bridge = BridgeConfig(name="front", host=host, options=options)
-        entry = Backend(name, cmd, bridge=bridge, proxy=proxy, env=env)
+            name = args.name.strip()
+            if not name or "/" in name or any(ch.isspace() for ch in name):
+                raise SystemExit('backend name must be non-empty and must not contain "/" or whitespace')
+            cmd = _parse_launch_cmd(args.cmd)
+            proxy = _parse_proxy(args.proxy)
+            env = _parse_env_list(args.env)
+            usage_cmd = (args.usage.strip() or None) if args.usage is not None else None
+            bridge = None
+            if args.remote:
+                conn = _ssh_conn(cmd)
+                if conn is None:
+                    raise SystemExit(
+                        "-r infers the ssh connection from a command like `ssh HOST ...`; "
+                        "for other launchers add `bridge = { host = ... }` to config.toml by hand"
+                    )
+                host, options = conn
+                bridge = BridgeConfig(name="front", host=host, options=options)
+            entry = Backend(name, cmd, bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
         for i, b in enumerate(backends):
-            if b.name == name:
+            if b.name == entry.name:
                 backends[i] = entry
                 break
         else:
             backends.append(entry)
         save_backends(path, backends)
         notes: list[str] = []
-        if bridge is not None:
-            notes.append(f"bridge {bridge.name} -> {bridge.host}")
-        if proxy:
-            notes.append(f"proxy {proxy}")
-        if env:
-            notes.append(f"env {', '.join(env)}")
+        if entry.bridge is not None:
+            notes.append(f"bridge {entry.bridge.name} -> {entry.bridge.host}")
+        if entry.proxy:
+            notes.append(f"proxy {entry.proxy}")
+        if entry.env:
+            notes.append(f"env {', '.join(entry.env)}")
+        if entry.usage_cmd:
+            notes.append(f"usage `{entry.usage_cmd}`")
         suffix = f" ({', '.join(notes)})" if notes else ""
-        print(f"saved backend {name} -> {path}{suffix}")
+        print(f"saved backend {entry.name} -> {path}{suffix}")
         return 0
     # remove
     kept = [b for b in backends if b.name != args.name]
@@ -563,6 +715,70 @@ def _backend(args: argparse.Namespace) -> int:
     save_backends(path, kept)
     print(f"removed backend {args.name}")
     return 0
+
+
+def _find_backend_by_name(backends: list[Backend], raw: str) -> Backend | None:
+    for b in backends:
+        if b.name == raw:
+            return b
+    lower = raw.lower()
+    ci = [b for b in backends if b.name.lower() == lower]
+    return ci[0] if len(ci) == 1 else None
+
+
+async def _run_usage_batch(targets: list[Backend]) -> list[UsageResult]:
+    return list(await asyncio.gather(*(run_usage_command(b) for b in targets)))
+
+
+def _usage(args: argparse.Namespace) -> int:
+    backends = load_backends(config_path())
+    if not backends:
+        raise SystemExit("no backends configured. Run: acpw backend add")
+
+    if args.backend:
+        target = _find_backend_by_name(backends, args.backend)
+        if target is None:
+            names = ", ".join(b.name for b in backends)
+            raise SystemExit(f"unknown backend {args.backend}. Available: {names}")
+        if not target.usage_cmd:
+            sys.stderr.write(
+                f"backend {target.name} has no usage command configured. "
+                "Run 'acpw backend add' (interactive) or pass '-u CMD' to set one.\n"
+            )
+            return 1
+        targets = [target]
+    else:
+        targets = [b for b in backends if b.usage_cmd]
+        if not targets:
+            print("no backends have a usage command configured. Run 'acpw backend add' to set one.")
+            return 0
+
+    results = asyncio.run(_run_usage_batch(targets))
+    color = _use_color()
+    by_name = {b.name: b for b in targets}
+    all_ok = True
+    for idx, res in enumerate(results):
+        if idx > 0:
+            print()
+        cfg = by_name[res.backend]
+        dot = _ansi("●", "32" if res.ok else "31", color)
+        meta_parts = [res.cmd]
+        if cfg.proxy:
+            meta_parts.append(f"via {cfg.proxy}")
+        meta = _ansi(f"({' · '.join(meta_parts)})", "2", color)
+        print(f"{dot} {_ansi(res.backend, '1;36', color)}  {meta}")
+        if res.ok:
+            if res.output:
+                for line in res.output.splitlines():
+                    print(f"  {line}")
+            else:
+                print(_ansi("  (no output)", "2", color))
+        else:
+            all_ok = False
+            err_text = res.error or "command failed"
+            for line in err_text.splitlines():
+                print(f"  {_ansi('✗', '31', color)} {line}")
+    return 0 if all_ok else 1
 
 
 def _use_color() -> bool:

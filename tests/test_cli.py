@@ -23,8 +23,8 @@ def test_backend_add_list_remove(
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    assert cli.main(["backend", "add", "opencode", "opencode", "acp"]) == 0
-    assert cli.main(["backend", "add", "qoder", "qoder", "acp", "--fast"]) == 0
+    assert cli.main(["backend", "add", "opencode", "-c", "opencode acp"]) == 0
+    assert cli.main(["backend", "add", "-c", "qoder acp --fast", "qoder"]) == 0
     capsys.readouterr()
 
     assert cli.main(["backend", "list"]) == 0
@@ -42,31 +42,26 @@ def test_backend_add_updates_existing(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    assert cli.main(["backend", "add", "a", "old", "acp"]) == 0
-    assert cli.main(["backend", "add", "a", "new", "acp", "--flag", "x y"]) == 0
+    assert cli.main(["backend", "add", "a", "-c", "old acp"]) == 0
+    assert cli.main(["backend", "add", "a", "-c", "new acp --flag 'x y'"]) == 0
     assert [b.cmd for b in load_backends(cfg)] == [["new", "acp", "--flag", "x y"]]
 
 
-def test_backend_add_derives_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_backend_add_requires_name_and_cmd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     cfg = tmp_path / "config.toml"
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    assert cli.main(["backend", "add", "opencode acp --flag 'x y'"]) == 0
-    [backend] = load_backends(cfg)
-    assert backend.name == "opencode"
-    assert backend.cmd == ["opencode", "acp", "--flag", "x y"]
-
-
-def test_backend_add_with_double_dash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = tmp_path / "config.toml"
-    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
-    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-
-    assert cli.main(["backend", "add", "--", "agent", "acp", "--verbose"]) == 0
-    [backend] = load_backends(cfg)
-    assert backend.name == "agent"
-    assert backend.cmd == ["acp", "--verbose"]
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "opencode"])
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "-c", "opencode acp"])
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "opencode", "-c", "   "])
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "opencode", "-c", "opencode 'unterminated"])
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add", "bad/name", "-c", "opencode acp"])
 
 
 def test_backend_add_remote_infers_ssh_host(
@@ -76,7 +71,7 @@ def test_backend_add_remote_infers_ssh_host(
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    assert cli.main(["backend", "add", "-r", "agy", "ssh", "cai", "/root/.local/bin/agy", "acp"]) == 0
+    assert cli.main(["backend", "add", "agy", "-r", "-c", "ssh cai /root/.local/bin/agy acp"]) == 0
     [backend] = load_backends(cfg)
     assert backend.cmd == ["ssh", "cai", "/root/.local/bin/agy", "acp"]
     assert backend.bridge == BridgeConfig(name="front", host="cai")
@@ -90,8 +85,8 @@ def test_backend_add_remote_keeps_ssh_options(tmp_path: Path, monkeypatch: pytes
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    cmd = ["ssh", "-p", "2222", "-oBatchMode=yes", "-l", "root", "box", "agent", "acp"]
-    assert cli.main(["backend", "add", "-r", "x", *cmd]) == 0
+    cmd_str = "ssh -p 2222 -oBatchMode=yes -l root box agent acp"
+    assert cli.main(["backend", "add", "x", "-r", "-c", cmd_str]) == 0
     [backend] = load_backends(cfg)
     assert backend.bridge == BridgeConfig(
         name="front", host="box", options=["-p", "2222", "-oBatchMode=yes", "-l", "root"]
@@ -103,7 +98,7 @@ def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
     with pytest.raises(SystemExit):
-        cli.main(["backend", "add", "-r", "x", "agent", "acp"])
+        cli.main(["backend", "add", "x", "-r", "-c", "agent acp"])
 
 
 def test_sessions_and_ls_show_activity(
@@ -249,60 +244,62 @@ def test_acp_without_backends_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         cli.main(["acp"])
 
 
-def test_check_working_backend(capsys: pytest.CaptureFixture[str]) -> None:
-    cmd = shlex.join([sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"])
-
-    assert cli.main(["check", cmd]) == 0
-    out = capsys.readouterr().out
-    assert "echo-agent" in out
-    assert "2 models" in out
-    assert "usable as an ACP backend" in out
-
-
-def test_check_broken_command(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["check", "acpw-no-such-agent-xyz"]) == 1
-    out = capsys.readouterr().out
-    assert "command not found" in out
-    assert "not usable as an ACP backend" in out
-
-
-def test_check_non_acp_command(capsys: pytest.CaptureFixture[str]) -> None:
-    assert cli.main(["check", sys.executable, "-c", "pass"]) == 1
-    out = capsys.readouterr().out
-    assert "before completing the ACP handshake" in out
-    assert "must speak ACP" in out
-
-
-def test_check_multi_token_command() -> None:
-    assert cli.main(["check", "--", sys.executable, str(FIXTURES / "echo_agent.py")]) == 0
-
-
-def test_check_remote_requires_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ACPW_CONFIG", str(tmp_path / "config.toml"))
-    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-
-    with pytest.raises(SystemExit):
-        cli.main(["check", "-r", sys.executable, str(FIXTURES / "echo_agent.py")])
-
-
-def test_check_passes_backend_flags(tmp_path: Path) -> None:
-    argv = ["check", "--cwd", str(tmp_path), sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"]
-    assert cli.main(argv) == 0
-
-
-def test_check_by_backend_name(
+def test_check_configured_backends_single_and_all(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("ACPW_CONFIG", str(tmp_path / "config.toml"))
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-    fixture = [sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"]
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
 
-    assert cli.main(["backend", "add", "echo", *fixture]) == 0
+    # 未配置后端时 check 应提示先添加
+    with pytest.raises(SystemExit):
+        cli.main(["check"])
+
+    good_cmd = shlex.join([sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"])
+    non_acp_cmd = shlex.join([sys.executable, "-c", "pass"])
+    assert cli.main(["backend", "add", "echo", "-c", good_cmd]) == 0
+    assert cli.main(["backend", "add", "broken", "-c", "acpw-no-such-agent-xyz"]) == 0
+    assert cli.main(["backend", "add", "plain", "-c", non_acp_cmd]) == 0
     capsys.readouterr()
-    assert cli.main(["check", "echo"]) == 0
-    out = capsys.readouterr().out
-    assert "echo-agent" in out
-    assert "2 models" in out
+
+    # 检查单个健康后端（含 --cwd 与大小写容错）
+    assert cli.main(["check", "--cwd", str(tmp_path), "ECHO"]) == 0
+    out_ok = capsys.readouterr().out
+    assert "echo-agent" in out_ok
+    assert "2 models" in out_ok
+    assert "usable as an ACP backend" in out_ok
+
+    # 检查单个缺失命令后端
+    assert cli.main(["check", "broken"]) == 1
+    out_broken = capsys.readouterr().out
+    assert "command not found" in out_broken
+    assert "not usable as an ACP backend" in out_broken
+
+    # 检查单个非 ACP 命令后端
+    assert cli.main(["check", "plain"]) == 1
+    out_plain = capsys.readouterr().out
+    assert "before completing the ACP handshake" in out_plain
+    assert "must speak ACP" in out_plain
+
+    # 无参检查全部已配置后端：有失败则返回 1，且全部后端都会输出
+    assert cli.main(["check"]) == 1
+    out_all = capsys.readouterr().out
+    assert "● echo" in out_all and "usable as an ACP backend" in out_all
+    assert "● broken" in out_all and "command not found" in out_all
+    assert "● plain" in out_all and "before completing the ACP handshake" in out_all
+
+    # 删掉故障后端后无参检查返回 0
+    assert cli.main(["backend", "remove", "broken"]) == 0
+    assert cli.main(["backend", "remove", "plain"]) == 0
+    capsys.readouterr()
+    assert cli.main(["check"]) == 0
+    assert "● echo" in capsys.readouterr().out
+
+    # 未知后端直接报错
+    with pytest.raises(SystemExit):
+        cli.main(["check", "ghost"])
 
 
 def test_alive_rejects_thread_tid_and_zombie(tmp_path: Path) -> None:
@@ -367,7 +364,7 @@ def test_backend_add_proxy_and_env_roundtrip(
     monkeypatch.setenv("ACPW_CONFIG", str(cfg))
     monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
 
-    assert cli.main(["backend", "add", "-x", "7890", "-e", "FOO=bar", "-e", "BAZ=a=b", "agy", "agy", "acp"]) == 0
+    assert cli.main(["backend", "add", "agy", "-c", "agy acp", "-x", "7890", "-e", "FOO=bar", "-e", "BAZ=a=b"]) == 0
     saved_note = capsys.readouterr().out
     assert "proxy http://127.0.0.1:7890" in saved_note
     assert "env FOO, BAZ" in saved_note
@@ -382,7 +379,7 @@ def test_backend_add_proxy_and_env_roundtrip(
     assert "env: FOO=bar, BAZ=a=b" in out
 
     with pytest.raises(SystemExit):
-        cli.main(["backend", "add", "-e", "INVALID", "agy", "agy", "acp"])
+        cli.main(["backend", "add", "agy", "-c", "agy acp", "-e", "INVALID"])
 
 
 def test_check_passes_proxy_and_env_to_subprocess(
@@ -403,9 +400,8 @@ def test_check_passes_proxy_and_env_to_subprocess(
         f"runpy.run_path({str(FIXTURES / 'echo_agent.py')!r}, run_name='__main__')\n"
     )
 
-    rc = cli.main(
-        ["backend", "add", "-x", "localhost:7890", "-e", "CUSTOM_VAR=hello", "wrap", sys.executable, str(wrapper)]
-    )
+    wrap_cmd = shlex.join([sys.executable, str(wrapper)])
+    rc = cli.main(["backend", "add", "wrap", "-c", wrap_cmd, "-x", "localhost:7890", "-e", "CUSTOM_VAR=hello"])
     assert rc == 0
     capsys.readouterr()
 
@@ -422,16 +418,6 @@ def test_check_passes_proxy_and_env_to_subprocess(
         "NO_PROXY": "127.0.0.1,localhost,::1",
         "CUSTOM_VAR": "hello",
     }
-
-    # --no-proxy 同时剥离配置和继承的代理变量
-    monkeypatch.setenv("HTTPS_PROXY", "http://inherited:9999")
-    assert cli.main(["check", "--no-proxy", "-e", "CUSTOM_VAR=override", "wrap"]) == 0
-    out_np = capsys.readouterr().out
-    assert "proxy: disabled (--no-proxy)" in out_np
-    seen_np = json.loads(dump_file.read_text())
-    assert seen_np["HTTPS_PROXY"] is None
-    assert seen_np["HTTP_PROXY"] is None
-    assert seen_np["CUSTOM_VAR"] == "override"
 
 
 def test_sessions_multi_id_and_branch_detail_view(
@@ -529,8 +515,8 @@ def test_status_overview_shows_db_sessions_backends_and_process_tree(
     assert not (home / "acpw.db").exists()
 
     # 注册后端并写入会话数据
-    assert cli.main(["backend", "add", "agy", "agy", "acp"]) == 0
-    assert cli.main(["backend", "add", "opencode", "opencode", "acp"]) == 0
+    assert cli.main(["backend", "add", "agy", "-c", "agy acp"]) == 0
+    assert cli.main(["backend", "add", "opencode", "-c", "opencode acp"]) == 0
     capsys.readouterr()
 
     live_acpw_pid = 41000
@@ -611,3 +597,150 @@ def test_read_proc_snapshot_parses_synthetic_proc(tmp_path: Path) -> None:
     assert snap[100].elapsed_sec == pytest.approx(120.0, abs=1.0)
     assert snap[101].ppid == 100
     assert snap[101].rss_bytes == 204800 * 1024
+
+
+def test_backend_add_usage_flag_and_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    assert cli.main(["backend", "add", "agy", "-c", "agy acp", "-x", "7890", "-u", "agy usage | head -n 5"]) == 0
+    assert cli.main(["backend", "add", "opencode", "-c", "opencode acp"]) == 0
+    out_add = capsys.readouterr().out
+    assert "usage `agy usage | head -n 5`" in out_add
+
+    backends = load_backends(cfg)
+    assert backends[0].usage_cmd == "agy usage | head -n 5"
+    assert backends[0].proxy == "http://127.0.0.1:7890"
+    assert backends[1].usage_cmd is None
+    # 未配置 usage_cmd 时不污染 config.toml
+    raw_toml = cfg.read_text()
+    assert raw_toml.count("usage_cmd") == 1
+
+    assert cli.main(["backend", "list"]) == 0
+    out_list = capsys.readouterr().out
+    assert "usage: agy usage | head -n 5" in out_list
+
+    # 兼容历史数组格式 usage_cmd = ["agy", "usage"]
+    cfg.write_text('[[backend]]\nname = "legacy"\ncmd = ["agy", "acp"]\nusage_cmd = ["agy", "usage"]\n')
+    assert load_backends(cfg)[0].usage_cmd == "agy usage"
+
+
+def test_backend_add_interactive_checks_before_saving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+
+    # 非 TTY 无参仍应报错退出，绝不阻塞
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: False)
+    with pytest.raises(SystemExit):
+        cli.main(["backend", "add"])
+
+    # TTY 无参进入交互向导：先故意填错命令 -> 自动检查失败 -> 选 edit 修正 -> 通过自动保存
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    good_cmd = shlex.join([sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"])
+    answers = iter(
+        [
+            "agy",
+            "acpw-no-such-agent-xyz",  # 首次填错命令
+            "bad://url",  # 非法代理触发重输
+            "7890",
+            "FOO=bar",
+            "agy usage | head -n 5",
+            "e",  # check 失败，进入重新编辑（保留其余已填项）
+            good_cmd,  # 仅修正启动命令，其余直接回车保留
+            "",
+            "",
+            "",
+        ]
+    )
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(answers))
+    assert cli.main(["backend", "add"]) == 0
+    out1 = capsys.readouterr().out
+    assert "Checking agy..." in out1
+    assert "not usable as an ACP backend" in out1
+    assert "usable as an ACP backend" in out1
+    assert "saved backend agy" in out1
+    [b] = load_backends(cfg)
+    assert b.name == "agy"
+    assert b.cmd == [sys.executable, str(FIXTURES / "echo_agent.py"), "--models", "a1,a2"]
+    assert b.proxy == "http://127.0.0.1:7890"
+    assert b.env == {"FOO": "bar"}
+    assert b.usage_cmd == "agy usage | head -n 5"
+
+    # 再次进入向导编辑已有后端：回车保留 cmd/proxy，'-' 清空 env，更新 usage_cmd，检查通过自动保存
+    edit_answers = iter(["agy", "", "", "-", "agy usage --json"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(edit_answers))
+    assert cli.main(["backend", "add"]) == 0
+    [b2] = load_backends(cfg)
+    assert b2.cmd == b.cmd
+    assert b2.proxy == "http://127.0.0.1:7890"
+    assert b2.env == {}
+    assert b2.usage_cmd == "agy usage --json"
+
+    # 检查失败时可选 cancel（不写入）或 save anyway（离线强制保存）
+    cancel_answers = iter(["offline", "acpw-no-such-agent-xyz", "", "", "", "c"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(cancel_answers))
+    assert cli.main(["backend", "add"]) == 130
+    assert [x.name for x in load_backends(cfg)] == ["agy"]
+
+    force_answers = iter(["offline", "acpw-no-such-agent-xyz", "", "", "", "s"])
+    monkeypatch.setattr("builtins.input", lambda _prompt="": next(force_answers))
+    assert cli.main(["backend", "add"]) == 0
+    assert [x.name for x in load_backends(cfg)] == ["agy", "offline"]
+
+    # Ctrl-C 取消不破坏已有配置
+    def _raise_interrupt(_prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("builtins.input", _raise_interrupt)
+    assert cli.main(["backend", "add"]) == 130
+    assert [x.name for x in load_backends(cfg)] == ["agy", "offline"]
+
+
+def test_usage_cli_runs_with_backend_proxy_and_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = tmp_path / "config.toml"
+    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
+    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
+    monkeypatch.setenv("NO_COLOR", "1")
+    monkeypatch.delenv("FORCE_COLOR", raising=False)
+
+    script = tmp_path / "fake_usage.py"
+    script.write_text(
+        "import os, sys\n"
+        "sys.stdout.write('\\r⠋ Fetching...\\r\\x1b[32mGemini\\tWeekly\\t98%\\x1b[0m\\n')\n"
+        "sys.stdout.write(f'Proxy\\t{os.environ.get(\"HTTPS_PROXY\", \"\")}\\t{os.environ.get(\"TAG\", \"\")}\\n')\n"
+        "sys.stdout.write('Ignored\\tLine\\t0%\\n')\n"
+    )
+    # 带 shell 管道验证 sh -c 执行能力
+    usage_str = f"{shlex.join([sys.executable, str(script)])} | head -n 2"
+    assert cli.main(["backend", "add", "agy", "-c", "agy acp", "-x", "7890", "-e", "TAG=ok", "-u", usage_str]) == 0
+    assert cli.main(["backend", "add", "opencode", "-c", "opencode acp"]) == 0
+    capsys.readouterr()
+
+    # 无参执行只查询配置了 usage_cmd 的后端，并自动继承代理和环境变量
+    assert cli.main(["usage"]) == 0
+    out = capsys.readouterr().out
+    assert "● agy" in out
+    assert "via http://127.0.0.1:7890" in out
+    assert "Fetching" not in out
+    assert "\x1b[" not in out
+    assert "Gemini  Weekly                 98%" in out
+    assert "Proxy   http://127.0.0.1:7890  ok" in out
+    assert "Ignored" not in out
+    assert "opencode" not in out
+
+    # 指定未配置 usage_cmd 的后端返回非零并提示
+    assert cli.main(["usage", "opencode"]) == 1
+    err = capsys.readouterr().err
+    assert "no usage command configured" in err
+
+    # 未知后端直接退出报错
+    with pytest.raises(SystemExit):
+        cli.main(["usage", "missing"])

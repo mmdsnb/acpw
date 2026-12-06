@@ -34,22 +34,25 @@ uv tool install git+https://github.com/mmdsnb/acpw   # 从 GitHub 源码安装�
 ### 1. 添加后端
 
 ```bash
-acpw backend add opencode opencode acp
-acpw backend add qoder qoder --acp
-acpw backend add -x http://localhost:7890 agy agy acp           # 单独给该后端配代理（支持简写 `-x 7890`）
-acpw backend add -e KEY=VAL opencode opencode acp              # 单独注入环境变量（可多次传入 `-e`）
-acpw backend add -r agy ssh user@host "bash -lc 'agy acp'"     # [实验性] 远程后端：桥接本机文件与终端
+acpw backend add                                                # 交互式向导（新增或编辑，保存前自动探活）
+acpw backend add opencode -c "opencode acp"
+acpw backend add qoder -c "qoder --acp"
+acpw backend add agy -c "agy acp" -x http://127.0.0.1:7890 -u "agy usage"
+                                                                # 单独配代理（支持简写 `-x 7890`）及可选用量查询命令 `-u`（走 sh -c）
+acpw backend add opencode -c "opencode acp" -e KEY=VAL          # 单独注入环境变量（可多次传入 `-e`）
+acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
+                                                                # [实验性] 远程后端：桥接本机文件与终端
 ```
 
-> `-r` 为**实验性特性**，仅建议在 Agent 无法在本机运行时使用（如只需网络代理，优先在本机运行 Agent 并配 `HTTPS_PROXY`）。远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。`-r` 下客户端注入的 `stdio` MCP 与 Agent 原生工具仍运行在远端。
+> `-r` 为**实验性特性**，仅建议在 Agent 无法在本机运行时使用（如只需网络代理，优先在本机运行 Agent 并配 `-x` 代理）。远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。`-r` 下客户端注入的 `stdio` MCP 与 Agent 原生工具仍运行在远端。
 
 ### 2. 自检（可选）
 
+交互式 `acpw backend add` 保存前会自动验证连通性；日常排障也可手动检查已配置后端：
+
 ```bash
-acpw check opencode                                  # 检查已注册后端（自动继承其代理与环境变量）
-acpw check -x 7890 agy acp                           # 临时指定代理测试命令
-acpw check -r agy                                    # 检查远程后端及本机桥接
-acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远程命令
+acpw check                                           # 检查全部已配置后端（自动继承各自代理与环境变量）
+acpw check opencode                                  # 检查单个已配置后端
 ```
 
 ### 3. 接入 ACP 客户端
@@ -70,11 +73,13 @@ acpw check -r ssh user@host "bash -lc 'agy acp'"     # 注册前直接测试远�
 | `/acpw:rename <新标题>` | 重命名当前会话并同步到前端 |
 | `/acpw:retry` | 回退上一轮对话上下文并重发最后一条用户消息 |
 | `/acpw:sync [all\|会话ID\|序号]` | 列出历史会话，或将当前会话绑定到已有会话以跨客户端（如 Toad ⇄ Zed）续聊 |
+| `/acpw:usage [后端名\|all]` | 查看当前会话上下文用量，并按后端自带代理/环境变量执行其 `usage_cmd` 查询配额 |
 
 ## 常用 CLI
 
 ```bash
 acpw status                  # 查看运行总览（内存占用、拉起的后端进程树、会话统计与 DB 大小）
+acpw usage [后端名]           # 查询已配置用量命令的后端配额（自动继承该后端的代理与环境变量）
 acpw sessions                # 查看会话列表（别名 `acpw ls`，多 ID 绑定时高亮最后活跃 ID）
 acpw sessions -a             # 查看会话并附带工作目录（cwd）
 acpw sessions acpw-24        # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
@@ -115,6 +120,7 @@ flowchart LR
 | `ACPW_HANDOFF_MAX_CHARS` | 交接历史最大字符数 | `120000` |
 | `ACPW_LOAD_MAX_TURNS` | `session/load` 向前端回放的最近轮数（`0` 为全量） | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | 远程桥接工具调用超时（秒） | `25` |
+| `ACPW_USAGE_TIMEOUT` | `acpw usage` / `/acpw:usage` 查询命令超时（秒） | `20` |
 
 后端所需 API Key 等凭据走各自环境变量，ACPW 原样透传。单个 `acpw` 进程同一时刻运行一个活跃后端，切换由用户主动发起。
 

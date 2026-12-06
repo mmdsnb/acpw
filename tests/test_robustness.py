@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -542,6 +543,7 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:rename",
             "acpw:retry",
             "acpw:sync",
+            "acpw:usage",
         ]
 
         sess = agent._get_session(created.session_id)
@@ -566,11 +568,12 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:rename",
             "acpw:retry",
             "acpw:sync",
+            "acpw:usage",
             "model",
             "compact",
         ]
         assert "查看当前会话状态" in merged[0].description
-        assert merged[6].description == "backend native"
+        assert merged[7].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
@@ -975,7 +978,16 @@ def test_load_session_preserves_backend_commands_during_suppressed_restore(
         cmd_updates = [u for _, u in client.updates if isinstance(u, AvailableCommandsUpdate)]
         assert len(cmd_updates) == 1
         names = [c.name for c in cmd_updates[0].available_commands]
-        assert names == ["acpw:status", "acpw:model", "acpw:mode", "acpw:rename", "acpw:retry", "acpw:sync", "compact"]
+        assert names == [
+            "acpw:status",
+            "acpw:model",
+            "acpw:mode",
+            "acpw:rename",
+            "acpw:retry",
+            "acpw:sync",
+            "acpw:usage",
+            "compact",
+        ]
         await agent.shutdown()
 
     asyncio.run(run())
@@ -1039,6 +1051,7 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
             "acpw:rename",
             "acpw:retry",
             "acpw:sync",
+            "acpw:usage",
             "new_cmd",
         ]
         await agent.shutdown()
@@ -1802,6 +1815,103 @@ def test_thought_level_normalization_and_cross_backend_fallback(tmp_path: Path) 
         resp4 = await agent.set_config_option("thought_level", vsid, "high")
         assert qoder_like.config_calls == []
         assert not any(getattr(o, "category", None) == "thought_level" for o in (resp4.config_options or []))
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_acpw_usage_command_shows_session_and_backend_quota(tmp_path: Path) -> None:
+    """/acpw:usage 显示当前会话上下文用量，并按目标后端的 proxy/env 执行 usage_cmd（不入历史）。"""
+    from acp.schema import Cost, Usage, UsageUpdate
+
+    script = tmp_path / "quota.py"
+    script.write_text(
+        "import os, sys\n"
+        "print('Gemini\\tWeekly\\t95%')\n"
+        "print(f'Env\\t{os.environ.get(\"HTTPS_PROXY\", \"\")}\\t{os.environ.get(\"QUOTA_TAG\", \"\")}')\n"
+    )
+    fail_script = tmp_path / "quota_fail.py"
+    fail_script.write_text("import sys; sys.stderr.write('quota api error\\n'); sys.exit(2)\n")
+
+    class _UsageBackend:
+        def __init__(self, agent_ref: ProxyAgent) -> None:
+            self.agent_ref = agent_ref
+
+        async def new_session(self, **_kw: Any) -> Any:
+            return NewSessionResponse(session_id="b-1")
+
+        async def prompt(self, session_id: str, prompt: list[Any], **_kw: Any) -> Any:
+            await self.agent_ref.forward_update(
+                session_id,
+                UsageUpdate(used=51024, size=1000000, cost=Cost(amount=0.12, currency="USD")),
+            )
+            return PromptResponse(
+                stop_reason="end_turn",
+                usage=Usage(total_tokens=1234, input_tokens=1000, output_tokens=234),
+            )
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        for bname in ("opencode", "agy", "broken"):
+            store.cache_models(
+                bname, {"option_id": "model", "current": "m1", "options": [{"value": "m1", "name": "M1"}]}
+            )
+        backends = [
+            Backend("opencode", ["echo"]),
+            Backend(
+                "agy",
+                ["echo"],
+                proxy="http://127.0.0.1:7890",
+                env={"QUOTA_TAG": "yes"},
+                usage_cmd=shlex.join([sys.executable, str(script)]),
+            ),
+            Backend("broken", ["echo"], usage_cmd=shlex.join([sys.executable, str(fail_script)])),
+        ]
+        agent = ProxyAgent(backends, store, backend_name="opencode")
+        client = _StubClient()
+        agent.on_connect(client)
+        agent._backend = _StubBackendProc(_UsageBackend(agent))  # type: ignore[assignment]
+
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        # 跑一轮普通对话触发 UsageUpdate 与 PromptResponse.usage 记录
+        await agent.prompt(vsid, [TextContentBlock(text="hello")])
+        assert store.last_turn(vsid) == 1
+
+        # 1. 在无 usage_cmd 的 opencode 上执行 /acpw:usage：显示上下文占用 + 未配置提示 + 已配置后端指引
+        client.updates.clear()
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage")])
+        assert resp.stop_reason == "end_turn"
+        assert store.last_turn(vsid) == 1  # 本地命令不入历史
+        msg1 = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "51,024 / 1,000,000" in msg1
+        assert "0.12 USD" in msg1
+        assert "1,234" in msg1
+        assert "未配置用量查询命令" in msg1
+        assert "/acpw:usage agy" in msg1
+
+        # 2. 不切后端直接查 /acpw:usage agy：自动继承 agy 的 proxy 与 env，并对齐 TSV 输出
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage agy")])
+        msg2 = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "### agy" in msg2
+        assert "Gemini  Weekly                 95%" in msg2
+        assert "Env     http://127.0.0.1:7890  yes" in msg2
+
+        # 3. /acpw:usage all 并发查询全部已配置后端，失败项展示错误且不影响成功项
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage all")])
+        msg3 = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "### agy" in msg3 and "95%" in msg3
+        assert "### broken" in msg3 and "quota api error" in msg3
+
+        # 4. 未知后端提示可用列表
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage ghost")])
+        msg4 = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "未找到后端" in msg4
 
         await agent.shutdown()
 
