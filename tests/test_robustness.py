@@ -544,6 +544,7 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:retry",
             "acpw:sync",
             "acpw:usage",
+            "acpw:export",
         ]
 
         sess = agent._get_session(created.session_id)
@@ -569,11 +570,12 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:retry",
             "acpw:sync",
             "acpw:usage",
+            "acpw:export",
             "model",
             "compact",
         ]
         assert "查看当前会话状态" in merged[0].description
-        assert merged[7].description == "backend native"
+        assert merged[8].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
@@ -986,6 +988,7 @@ def test_load_session_preserves_backend_commands_during_suppressed_restore(
             "acpw:retry",
             "acpw:sync",
             "acpw:usage",
+            "acpw:export",
             "compact",
         ]
         await agent.shutdown()
@@ -1052,6 +1055,7 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
             "acpw:retry",
             "acpw:sync",
             "acpw:usage",
+            "acpw:export",
             "new_cmd",
         ]
         await agent.shutdown()
@@ -1912,6 +1916,115 @@ def test_acpw_usage_command_shows_session_and_backend_quota(tmp_path: Path) -> N
         await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage ghost")])
         msg4 = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
         assert "未找到后端" in msg4
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_acpw_export_command_and_backend_pid_injection(tmp_path: Path, monkeypatch: Any) -> None:
+    """/acpw:export 导出当前会话（不入历史），BackendProcess 启动时注入 ACPW_PID 与 ACPW_HOME。"""
+    import json
+    import os
+
+    from acpw.proxy.backend import BackendProcess
+
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    backend_client = _StubBackendClient()
+
+    class _ReplyBackendClient(_StubBackendClient):
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            await agent.forward_update(
+                session_id,
+                AgentMessageChunk(session_update="agent_message_chunk", content=TextContentBlock(text="收到回复")),
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+    backend_client = _ReplyBackendClient()
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    agent = ProxyAgent([Backend("a", ["a"])], store, backend_name="a")
+    agent.on_connect(client)
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda _cmd, _proxy: _Proc(backend_client))
+
+    # 验证真实 BackendProcess.start 会向 spawn_agent_process 注入 ACPW_PID 和 ACPW_HOME
+    captured_env: dict[str, str] = {}
+
+    class _FakeSpawnCtx:
+        async def __aenter__(self) -> tuple[Any, Any]:
+            class _FakeConn:
+                async def initialize(self, **_kw: Any) -> InitializeResponse:
+                    return InitializeResponse(protocol_version=PROTOCOL_VERSION)
+
+            class _FakeProc:
+                returncode = None
+
+            return _FakeConn(), _FakeProc()
+
+        async def __aexit__(self, *_exc: Any) -> None:
+            return None
+
+    def fake_spawn(_factory: Any, *_cmd: str, env: dict[str, str], **_kw: Any) -> _FakeSpawnCtx:
+        captured_env.update(env)
+        return _FakeSpawnCtx()
+
+    monkeypatch.setattr("acpw.proxy.backend.spawn_agent_process", fake_spawn)
+
+    async def run() -> None:
+        bp = BackendProcess(["echo"], agent)
+        await bp.start({"protocol_version": PROTOCOL_VERSION})
+        await bp.stop()
+        assert captured_env["ACPW_PID"] == str(os.getpid())
+        assert captured_env["ACPW_HOME"] == str(tmp_path)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        # 1. 空会话导出给出友好提示
+        client.updates.clear()
+        resp = await agent.prompt(vsid, [TextContentBlock(text="/acpw:export")])
+        assert resp.stop_reason == "end_turn"
+        msg_empty = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "暂无可导出" in msg_empty
+
+        # 2. 跑一轮真实对话，再导出完整 Markdown 与 --user-only JSON
+        await agent.prompt(vsid, [TextContentBlock(text="帮我记住这条规则")])
+        assert store.last_turn(vsid) == 1
+
+        md_out = tmp_path / "chat.md"
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text=f"/acpw:export {md_out.name}")])
+        assert store.last_turn(vsid) == 1  # 本地命令不入历史
+        notice = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert str(md_out) in notice
+        assert md_out.is_file()
+        md_text = md_out.read_text(encoding="utf-8")
+        assert "帮我记住这条规则" in md_text and "收到回复" in md_text
+
+        json_out = tmp_path / "user.json"
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text=f"/acpw:export --user-only --json {json_out}")])
+        data = json.loads(json_out.read_text(encoding="utf-8"))
+        assert len(data["sessions"]) == 1
+        assert [m["role"] for m in data["sessions"][0]["messages"]] == ["user"]
+        assert data["sessions"][0]["messages"][0]["text"] == "帮我记住这条规则"
+
+        # 3. 未知 flag 给出用法提示
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:export --bogus")])
+        err_msg = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "未知选项" in err_msg
+
+        # 4. 自然语言提问不误拦截，正常放行给后端
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:export 这个命令是怎么实现的？")])
+        assert store.last_turn(vsid) == 2
 
         await agent.shutdown()
 

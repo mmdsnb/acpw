@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -23,6 +24,30 @@ class SessionEndpoint:
     created_at: float
 
 
+@dataclass(frozen=True)
+class ExportMessage:
+    """导出用的单条历史消息。"""
+
+    id: int
+    turn: int
+    role: str
+    text: str
+    ts: float
+
+
+@dataclass(frozen=True)
+class ExportSession:
+    """导出用的完整会话记录（不含工具细节）。"""
+
+    vsid: str
+    cwd: str
+    title: str | None
+    backend: str | None
+    created_at: float
+    updated_at: float
+    messages: list[ExportMessage]
+
+
 def default_home() -> Path:
     base = os.environ.get("ACPW_HOME")
     if base:
@@ -36,6 +61,7 @@ class Store:
 
     def __init__(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
+        self.path = path
         self._db = sqlite3.connect(path)
         self._closed = False
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -464,6 +490,104 @@ class Store:
             "SELECT role, text FROM messages WHERE vsid = ? AND id > ? ORDER BY id", (vsid, after_id)
         ).fetchall()
         return [(r, t) for r, t in rows if r in ("user", "assistant")]
+
+    def find_session_by_pids(self, pids: Sequence[int], *, cwd: str | None = None) -> str | None:
+        """按 acpw 进程 PID（优先 endpoint_activity，再查 activity）定位最近活跃的规范会话。"""
+        clean_pids = [int(p) for p in pids if p > 0]
+        if not clean_pids:
+            return None
+        placeholders = ",".join("?" for _ in clean_pids)
+        norm_cwd = os.path.normpath(cwd) if cwd else None
+
+        candidates: list[tuple[int, int, float, str]] = []
+        ep_rows = self._db.execute(
+            f"SELECT ea.canonical_vsid, s.cwd, ea.ts FROM endpoint_activity ea"
+            f" JOIN sessions s ON s.vsid = ea.canonical_vsid"
+            f" WHERE ea.pid IN ({placeholders})",
+            clean_pids,
+        ).fetchall()
+        for canonical, row_cwd, ts in ep_rows:
+            cwd_match = 1 if (norm_cwd is not None and os.path.normpath(str(row_cwd)) == norm_cwd) else 0
+            candidates.append((cwd_match, 1, float(ts), str(canonical)))
+
+        act_rows = self._db.execute(
+            f"SELECT a.vsid, s.cwd, a.ts FROM activity a"
+            f" JOIN sessions s ON s.vsid = a.vsid"
+            f" WHERE a.pid IN ({placeholders})",
+            clean_pids,
+        ).fetchall()
+        for canonical, row_cwd, ts in act_rows:
+            cwd_match = 1 if (norm_cwd is not None and os.path.normpath(str(row_cwd)) == norm_cwd) else 0
+            candidates.append((cwd_match, 0, float(ts), str(canonical)))
+
+        if not candidates:
+            return None
+        candidates.sort(key=lambda item: (item[0], item[2], item[1]), reverse=True)
+        return candidates[0][3]
+
+    def list_sessions_for_cwd(self, cwd: str, *, include_empty: bool = False) -> list[str]:
+        """返回指定工作目录下的规范会话 ID 列表（按最近活跃倒序）。"""
+        norm_cwd = os.path.normpath(cwd)
+        rows = self._db.execute(
+            "SELECT s.vsid, s.cwd, COALESCE(a.ts, s.created_at) AS updated_at, s.created_at,"
+            " EXISTS (SELECT 1 FROM messages m WHERE m.vsid = s.vsid AND m.role IN ('user', 'assistant')) AS has_msg"
+            " FROM sessions s LEFT JOIN activity a ON a.vsid = s.vsid"
+            " ORDER BY updated_at DESC, s.created_at DESC, s.vsid DESC"
+        ).fetchall()
+        result: list[str] = []
+        for vsid, row_cwd, _updated, _created, has_msg in rows:
+            if os.path.normpath(str(row_cwd)) != norm_cwd:
+                continue
+            if not include_empty and not has_msg:
+                continue
+            result.append(str(vsid))
+        return result
+
+    def export_session(
+        self,
+        vsid: str,
+        *,
+        user_only: bool = False,
+        since_ts: float | None = None,
+    ) -> ExportSession | None:
+        """读取单个规范会话的元信息与全量消息（不裁剪）。"""
+        canonical = self.resolve_vsid(vsid)
+        row = self._db.execute(
+            "SELECT s.vsid, s.cwd, s.title, a.backend, s.created_at, COALESCE(a.ts, s.created_at)"
+            " FROM sessions s LEFT JOIN activity a ON a.vsid = s.vsid"
+            " WHERE s.vsid = ?",
+            (canonical,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        clauses = ["vsid = ?"]
+        params: list[Any] = [canonical]
+        if user_only:
+            clauses.append("role = 'user'")
+        else:
+            clauses.append("role IN ('user', 'assistant')")
+        if since_ts is not None:
+            clauses.append("ts >= ?")
+            params.append(since_ts)
+
+        msg_rows = self._db.execute(
+            f"SELECT id, turn, role, text, ts FROM messages WHERE {' AND '.join(clauses)} ORDER BY id ASC",
+            params,
+        ).fetchall()
+        messages = [
+            ExportMessage(id=int(mid), turn=int(turn), role=str(role), text=str(text), ts=float(ts))
+            for mid, turn, role, text, ts in msg_rows
+        ]
+        return ExportSession(
+            vsid=str(row[0]),
+            cwd=str(row[1]),
+            title=str(row[2]) if row[2] else None,
+            backend=str(row[3]) if row[3] else None,
+            created_at=float(row[4]),
+            updated_at=float(row[5]),
+            messages=messages,
+        )
 
     def apply_compaction(
         self, vsid: str, cid: str, *, status: str | None = None, summary: str | None = None, chunk: str | None = None

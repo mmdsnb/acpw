@@ -74,6 +74,7 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 | `/acpw:retry` | Roll back the last turn in context and resend the last user message |
 | `/acpw:sync [all\|id\|index]` | List sessions or bind the current session to an existing one across clients (e.g. Toad ⇄ Zed) |
 | `/acpw:usage [backend\|all]` | Show current session context usage and run the backend's `usage_cmd` with its proxy/env |
+| `/acpw:export [--user-only] [--json] [path]` | Export the current session's full history to a file (default `/tmp/<id>.md`, not saved to history) |
 
 ## CLI
 
@@ -83,6 +84,9 @@ acpw usage [backend]         # Query quota/usage for backends with a usage comma
 acpw sessions                # List sessions (alias: `acpw ls`; highlights most active linked ID)
 acpw sessions -a             # Also show each session's working directory (cwd)
 acpw sessions acpw-24        # Inspect one session and its linked ID tree (canonical or alias)
+acpw export                  # Export current session (auto-detected inside acpw, or latest in cwd)
+acpw export --user-only      # Export only user prompts (#n + timestamp, ideal for reflection/skills)
+acpw export --all -o all.md  # Export all sessions in cwd to a file (also supports --days N / --json / ID)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend
 acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)

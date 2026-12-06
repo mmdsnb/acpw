@@ -55,12 +55,15 @@ class BackendProcess:
     async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
         self._stack = AsyncExitStack()
         await self._stack.__aenter__()
+        env = dict(self.env if self.env is not None else os.environ)
+        env["ACPW_PID"] = str(os.getpid())
+        env["ACPW_HOME"] = str(self._proxy._store.path.parent)
         self.conn, self.proc = await self._stack.enter_async_context(
             # SDK 默认只继承裁剪过的环境变量，后端需要完整环境（PATH、API key 等）
             spawn_agent_process(
                 lambda _c: cast(Client, BackendClient(self._proxy, self)),
                 *self._cmd,
-                env=self.env if self.env is not None else dict(os.environ),
+                env=env,
                 use_unstable_protocol=self._proxy._unstable,
             )
         )

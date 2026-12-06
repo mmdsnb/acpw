@@ -4,10 +4,13 @@ import asyncio
 import contextlib
 import os
 import re
+import shlex
+import tempfile
 import time
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, cast
 
 from acp.exceptions import RequestError
@@ -71,6 +74,7 @@ from acpw import __version__
 from acpw.bridge import AcpBridgeDelegate, BridgePool
 from acpw.config import Backend, build_backend_env
 from acpw.errors import BackendGone
+from acpw.export import format_export
 from acpw.log import log
 from acpw.models import dump_model, join_model, model_option, probe_models, release_session, split_model
 from acpw.proxy.backend import BackendProcess
@@ -142,6 +146,11 @@ ACPW_USAGE_COMMAND = AvailableCommand(
     description="查看当前会话上下文用量及后端配额（用法: /acpw:usage [后端名 | all]）",
     input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[backend | all]")),
 )
+ACPW_EXPORT_COMMAND = AvailableCommand(
+    name="acpw:export",
+    description="导出当前会话历史到文件（用法: /acpw:export [--user-only] [--json] [路径]）",
+    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[--user-only] [--json] [path]")),
+)
 ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_STATUS_COMMAND,
     ACPW_MODEL_COMMAND,
@@ -150,6 +159,7 @@ ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
     ACPW_RETRY_COMMAND,
     ACPW_SYNC_COMMAND,
     ACPW_USAGE_COMMAND,
+    ACPW_EXPORT_COMMAND,
 )
 _ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
 _CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
@@ -1009,6 +1019,8 @@ class ProxyAgent:
             return await self._handle_sync_command(session_id, arg)
         if cmd == "usage":
             return await self._handle_usage_command(session_id, arg)
+        if cmd == "export":
+            return await self._handle_export_command(session_id, arg)
         if arg and not _CMD_ARG_TOKEN_RE.match(arg):
             return False
         names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
@@ -1339,6 +1351,79 @@ class ProxyAgent:
                     lines.append(f"查询失败：{res.error or '命令执行失败'}")
 
         await self._notify(session_id, "\n".join(lines))
+        return True
+
+    async def _handle_export_command(self, session_id: str, arg: str) -> bool:
+        user_only = False
+        as_json = False
+        raw_path: str | None = None
+        if arg:
+            try:
+                tokens = shlex.split(arg)
+            except ValueError:
+                return False
+            for tok in tokens:
+                if tok in ("--user-only", "-u"):
+                    user_only = True
+                elif tok == "--json":
+                    as_json = True
+                elif tok.startswith("-"):
+                    await self._notify(
+                        session_id,
+                        f"未知选项: `{tok}`\n\n用法: `/acpw:export [--user-only] [--json] [路径]`",
+                    )
+                    return True
+                elif raw_path is None:
+                    is_path_like = (
+                        bool(_CMD_ARG_TOKEN_RE.match(tok))
+                        or "/" in tok
+                        or "\\" in tok
+                        or tok.startswith("~")
+                    )
+                    if not is_path_like:
+                        return False
+                    raw_path = tok
+                else:
+                    return False
+
+        sess = self._get_session(session_id)
+        canonical = sess.canonical_vsid
+        exported = self._store.export_session(canonical, user_only=user_only)
+        if exported is None or not exported.messages:
+            await self._notify(session_id, "当前会话暂无可导出的历史消息。")
+            return True
+
+        ext = "json" if as_json else "md"
+        default_name = f"{canonical}{'-user' if user_only else ''}.{ext}"
+        if raw_path:
+            target = Path(raw_path).expanduser()
+            if not target.is_absolute():
+                target = Path(sess.cwd) / target
+            if raw_path.endswith(("/", os.sep)) or target.is_dir():
+                target = target / default_name
+        else:
+            target = Path(tempfile.gettempdir()) / default_name
+
+        content = format_export([exported], user_only=user_only, as_json=as_json)
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        except OSError as exc:
+            await self._notify(session_id, f"导出失败: {exc}")
+            return True
+
+        mode_label = "仅用户原话" if user_only else "完整对话"
+        fmt_label = "JSON" if as_json else "Markdown"
+        size_kb = len(content.encode("utf-8")) / 1024
+        await self._notify(
+            session_id,
+            "\n".join(
+                [
+                    f"已导出当前会话 `{canonical}`（{mode_label} · {fmt_label} · {len(exported.messages)} 条）",
+                    f"- **文件**: `{target}`（{size_kb:.1f} KB）",
+                ]
+            ),
+        )
         return True
 
     def _format_sync_list(

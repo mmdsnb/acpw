@@ -74,6 +74,7 @@ acpw check opencode                                  # 检查单个已配置后�
 | `/acpw:retry` | 回退上一轮对话上下文并重发最后一条用户消息 |
 | `/acpw:sync [all\|会话ID\|序号]` | 列出历史会话，或将当前会话绑定到已有会话以跨客户端（如 Toad ⇄ Zed）续聊 |
 | `/acpw:usage [后端名\|all]` | 查看当前会话上下文用量，并按后端自带代理/环境变量执行其 `usage_cmd` 查询配额 |
+| `/acpw:export [--user-only] [--json] [路径]` | 导出当前会话完整历史到文件（默认 `/tmp/<id>.md`，不刷屏、不入历史） |
 
 ## 常用 CLI
 
@@ -83,6 +84,9 @@ acpw usage [后端名]           # 查询已配置用量命令的后端配额（
 acpw sessions                # 查看会话列表（别名 `acpw ls`，多 ID 绑定时高亮最后活跃 ID）
 acpw sessions -a             # 查看会话并附带工作目录（cwd）
 acpw sessions acpw-24        # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
+acpw export                  # 导出当前会话（在会话内自动锁死当前会话，普通终端取当前目录最新会话）
+acpw export --user-only      # 仅导出用户原话（带 #n 编号与时间戳，适合复盘或供 Skill 读取）
+acpw export --all -o all.md  # 导出当前目录全部会话到文件（另支持 --days N / --json / 指定会话 ID）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）

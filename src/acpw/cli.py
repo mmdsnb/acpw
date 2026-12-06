@@ -29,9 +29,10 @@ from acpw.config import (
     parse_env_item,
     save_backends,
 )
+from acpw.export import detect_current_session, format_export
 from acpw.log import log
 from acpw.proxy import ProxyAgent
-from acpw.store import SessionEndpoint, Store, default_home
+from acpw.store import ExportSession, SessionEndpoint, Store, default_home
 from acpw.usage import UsageResult, run_usage_command
 
 MAIN_EXAMPLES = """\
@@ -44,6 +45,7 @@ examples:
   acpw http --port 8000                      # or over Streamable HTTP
   acpw status                                # runtime overview (processes, memory, db)
   acpw sessions                              # list sessions (alias: acpw ls)
+  acpw export                                # export current session (or latest in cwd)
   acpw clean                                 # delete empty exited sessions
   acpw clean -d 30                           # delete exited sessions older than 30 days
 """
@@ -87,6 +89,15 @@ examples:
   acpw check                                 # check all configured backends
   acpw check agy                             # check one configured backend
   acpw check --cwd /repo qoder               # probe in a specific working directory
+"""
+
+EXPORT_EXAMPLES = """\
+examples:
+  acpw export                                # export current session (inside acpw) or latest in cwd
+  acpw export --user-only                    # export user prompts only (#n + timestamp)
+  acpw export acpw-24 -o chat.md             # export a specific session to a file
+  acpw export --all --cwd /repo              # export all sessions in a directory
+  acpw export --days 7 --json                # export messages from the last 7 days as JSON
 """
 
 
@@ -232,6 +243,54 @@ def main(argv: list[str] | None = None) -> int:
         help="backend name (default: all backends with a usage command configured)",
     )
 
+    export = sub.add_parser(
+        "export",
+        help="export session history from acpw.db",
+        epilog=EXPORT_EXAMPLES,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    export.add_argument(
+        "session_id",
+        nargs="?",
+        default=None,
+        help="session ID or alias (default: current active acpw session, or latest session in --cwd)",
+    )
+    export.add_argument(
+        "--cwd",
+        default=None,
+        help="project directory to match (default: current working directory)",
+    )
+    export.add_argument(
+        "--all",
+        action="store_true",
+        help="export all non-empty sessions in --cwd instead of a single session",
+    )
+    export.add_argument(
+        "--user-only",
+        action="store_true",
+        help="export only user messages (numbered #n with timestamps)",
+    )
+    export.add_argument(
+        "--days",
+        type=int,
+        default=None,
+        help="only include messages from the last N days",
+    )
+    export.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="output structured JSON instead of Markdown",
+    )
+    export.add_argument(
+        "-o",
+        "--output",
+        default=None,
+        metavar="FILE",
+        help="write exported output to FILE instead of stdout",
+    )
+    export.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+
     args = parser.parse_args(argv)
     if args.command == "acp":
         return _acp(args.backend, args.home)
@@ -243,6 +302,8 @@ def main(argv: list[str] | None = None) -> int:
         return _check(args)
     if args.command == "usage":
         return _usage(args)
+    if args.command == "export":
+        return _export(args)
     if args.command == "clean":
         return _clean(args)
     if args.command in ("sessions", "ls"):
@@ -1485,6 +1546,77 @@ def _clean(args: argparse.Namespace) -> int:
                 print("nothing to clean: no empty exited sessions")
             else:
                 print(f"nothing to clean: no exited sessions older than {days} day(s)")
+    return 0
+
+
+def _export(args: argparse.Namespace) -> int:
+    if args.session_id and args.all:
+        sys.stderr.write("acpw: cannot combine SESSION_ID with --all\n")
+        return 2
+    if args.days is not None and args.days < 0:
+        sys.stderr.write("acpw: --days must be a non-negative integer\n")
+        return 2
+
+    db = _db_path(args.home)
+    if not db.exists():
+        sys.stderr.write("acpw: no sessions yet\n")
+        return 1
+
+    since_ts = (time.time() - args.days * 86400.0) if (args.days is not None and args.days > 0) else None
+    target_cwd = str(Path(args.cwd or ".").expanduser().resolve())
+
+    with Store(db) as store:
+        vsids: list[str]
+        if args.session_id:
+            matched = store.find_vsid_ci(args.session_id)
+            if matched is None:
+                sys.stderr.write(f"acpw: unknown session: {args.session_id}\n")
+                return 1
+            vsids = [matched]
+        elif args.all:
+            vsids = store.list_sessions_for_cwd(target_cwd, include_empty=False)
+            if not vsids:
+                sys.stderr.write(f"acpw: no sessions with messages found for {target_cwd}\n")
+                return 1
+        else:
+            detected = detect_current_session(store, cwd=target_cwd) if args.cwd is None else None
+            if detected is not None:
+                vsids = [detected]
+            else:
+                cwd_vsids = store.list_sessions_for_cwd(target_cwd, include_empty=False)
+                if not cwd_vsids:
+                    sys.stderr.write(f"acpw: no sessions with messages found for {target_cwd}\n")
+                    return 1
+                vsids = [cwd_vsids[0]]
+
+        exported: list[ExportSession] = []
+        for vsid in vsids:
+            item = store.export_session(vsid, user_only=args.user_only, since_ts=since_ts)
+            if item is not None:
+                exported.append(item)
+
+        if args.all:
+            # 多会话复盘按创建时间正序排列，并跳过时间窗口内无消息的会话
+            exported = [s for s in exported if s.messages]
+            exported.sort(key=lambda s: (s.created_at, s.vsid))
+
+        if not exported or all(not s.messages for s in exported):
+            if args.days:
+                sys.stderr.write(f"acpw: no messages found in the last {args.days} day(s)\n")
+            else:
+                sys.stderr.write("acpw: no messages to export\n")
+            return 1
+
+    rendered = format_export(exported, user_only=args.user_only, as_json=args.as_json)
+    if args.output:
+        out_path = Path(args.output).expanduser()
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(rendered, encoding="utf-8")
+        total = sum(len(s.messages) for s in exported)
+        kind = "prompt(s)" if args.user_only else "message(s)"
+        print(f"exported {len(exported)} session(s) ({total} {kind}) -> {out_path}")
+    else:
+        sys.stdout.write(rendered)
     return 0
 
 

@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import sqlite3
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -744,3 +746,102 @@ def test_usage_cli_runs_with_backend_proxy_and_env(
     # 未知后端直接退出报错
     with pytest.raises(SystemExit):
         cli.main(["usage", "missing"])
+
+
+def test_export_cli_current_pid_cwd_all_and_formats(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    """acpw export 支持 ACPW_PID 自动锁当前会话、父进程链兜底、--cwd/--all/--user-only/--days/--json/-o。"""
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    other = tmp_path / "other"
+    proj.mkdir()
+    other.mkdir()
+
+    # 尚无数据库时不建空库并报错
+    assert cli.main(["export", "--home", str(home)]) == 1
+    assert "no sessions yet" in capsys.readouterr().err
+    assert not (home / "acpw.db").exists()
+
+    with Store(home / "acpw.db") as store:
+        store.add_session("acpw-1", str(proj))
+        store.set_title("acpw-1", "旧会话")
+        store.add_message("acpw-1", 1, "user", "第一句用户要求")
+        store.add_message("acpw-1", 1, "assistant", "第一句助手回复")
+        store.add_message("acpw-1", 2, "user", "多行要求\n第二行细节")
+        store.add_message("acpw-1", 2, "assistant", "第二句助手回复")
+        store.touch("acpw-1", "agy", 42001, client_name="codeg")
+
+        # 制造一个同目录但更新的并发会话（另一进程 PID 42002），验证 ACPW_PID 不串台
+        store.add_session("acpw-2", str(proj))
+        store.set_title("acpw-2", "新会话")
+        store.add_message("acpw-2", 1, "user", "另一条会话的消息")
+        store.add_message("acpw-2", 1, "assistant", "另一条会话的回复")
+        store.touch("acpw-2", "opencode", 42002, client_name="codeg")
+
+        # 给 acpw-1 建一个别名，验证别名 ID 可直接导出
+        store.bind_alias("acpw-1-alias", "acpw-1", client_name="codeg", backend="agy", pid=42001)
+
+        # 造一条 10 天前的消息用于 --days 过滤测试
+        store._db.execute("UPDATE messages SET ts = ts - 864000 WHERE vsid = 'acpw-1' AND turn = 1")
+        store._db.commit()
+
+        # 其他目录会话
+        store.add_session("acpw-3", str(other))
+        store.add_message("acpw-3", 1, "user", "别的项目")
+        store.touch("acpw-3", "agy", 42003, client_name="codeg")
+
+    monkeypatch.chdir(proj)
+    monkeypatch.delenv("ACPW_PID", raising=False)
+
+    # 1. 在 acpw 进程内（ACPW_PID=42001）：自动锁死 acpw-1，即使同目录有更新的 acpw-2
+    monkeypatch.setenv("ACPW_PID", "42001")
+    assert cli.main(["export", "--home", str(home), "--user-only"]) == 0
+    out1 = capsys.readouterr().out
+    assert "session: `acpw-1`" in out1
+    assert "第一句用户要求" in out1
+    assert "多行要求\n第二行细节" in out1
+    assert "第一句助手回复" not in out1
+    assert "另一条会话的消息" not in out1
+
+    # 2. 无 ACPW_PID 时按父进程链 /proc/<pid>/stat 回溯也能锁死 acpw-1
+    monkeypatch.delenv("ACPW_PID", raising=False)
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "50002").mkdir(parents=True)
+    (fake_proc / "50002" / "stat").write_text("50002 (agy acp) S 42001 1 1 0\n")
+    (fake_proc / "42001").mkdir(parents=True)
+    (fake_proc / "42001" / "stat").write_text("42001 (acpw) S 1 1 1 0\n")
+    from acpw.export import detect_current_session
+
+    with Store(home / "acpw.db") as store:
+        assert detect_current_session(store, cwd=str(proj), env={}, proc_root=fake_proc, start_ppid=50002) == "acpw-1"
+
+    # 3. 普通终端（不在 acpw 进程树中）默认导当前目录最近活跃会话 acpw-2
+    monkeypatch.setattr("acpw.cli.detect_current_session", lambda *_a, **_kw: None)
+    assert cli.main(["export", "--home", str(home)]) == 0
+    out_latest = capsys.readouterr().out
+    assert "session: `acpw-2`" in out_latest
+    assert "另一条会话的消息" in out_latest
+    assert "另一条会话的回复" in out_latest
+
+    # 4. --all 导出当前目录全部会话，且支持 --json
+    assert cli.main(["export", "--home", str(home), "--all", "--user-only", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert [s["vsid"] for s in payload["sessions"]] == ["acpw-1", "acpw-2"]
+    assert all(m["role"] == "user" for s in payload["sessions"] for m in s["messages"])
+    assert [m["n"] for s in payload["sessions"] for m in s["messages"]] == [1, 2, 3]
+
+    # 5. 按别名 ID 导出 + --days 过滤 + -o 写文件
+    out_file = tmp_path / "exports" / "recent.md"
+    assert cli.main(["export", "acpw-1-alias", "--home", str(home), "--days", "3", "-o", str(out_file)]) == 0
+    summary = capsys.readouterr().out
+    assert "exported 1 session(s)" in summary
+    text = out_file.read_text(encoding="utf-8")
+    assert "多行要求\n第二行细节" in text
+    assert "第一句用户要求" not in text
+
+    # 6. 参数互斥与非法值校验
+    assert cli.main(["export", "acpw-1", "--all", "--home", str(home)]) == 2
+    assert "cannot combine" in capsys.readouterr().err
+    assert cli.main(["export", "--days", "-1", "--home", str(home)]) == 2
+    assert "non-negative" in capsys.readouterr().err
+    assert cli.main(["export", "acpw-999", "--home", str(home)]) == 1
+    assert "unknown session" in capsys.readouterr().err
