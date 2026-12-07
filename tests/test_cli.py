@@ -567,6 +567,27 @@ def test_status_overview_shows_db_sessions_backends_and_process_tree(
     assert "└─ agy acp" in out and "260 MB" in out and f"pid {live_child_pid}" in out
     assert "████████████" in out
 
+    # 多进程同时挂载同一规范会话（本体 acpw-1 + 别名 acpw-4）：各进程按各自实际挂载的 ID 显示且 alive 仍计 1
+    alias_acpw_pid = 42000
+    with Store(home / "acpw.db") as store:
+        store.add_session("acpw-4", "/repo/a")
+        store.bind_alias("acpw-4", "acpw-1", client_name="codeg", backend="agy", pid=alias_acpw_pid)
+        store.touch("acpw-4", "agy", alias_acpw_pid, client_vsid="acpw-4", client_name="codeg")
+    fake_snapshot[alias_acpw_pid] = cli._ProcInfo(
+        pid=alias_acpw_pid,
+        ppid=1,
+        rss_bytes=64 * 1024 * 1024,
+        elapsed_sec=300.0,
+        argv=["/usr/bin/python3", "/usr/local/bin/acpw", "acp"],
+    )
+    assert cli.main(["status", "--home", str(home)]) == 0
+    out2 = capsys.readouterr().out
+    assert "3 total  (1 alive · 2 exited · 1 empty · 3 msgs)" in out2
+    pid1_line = next(line for line in out2.splitlines() if f"pid {live_acpw_pid}" in line)
+    pid2_line = next(line for line in out2.splitlines() if f"pid {alias_acpw_pid}" in line)
+    assert "(acpw-1)" in pid1_line and "acpw-4" not in pid1_line
+    assert "(acpw-4)" in pid2_line and "acpw-1" not in pid2_line
+
 
 def test_read_proc_snapshot_parses_synthetic_proc(tmp_path: Path) -> None:
     """_read_proc_snapshot 正确解析 /proc 内存/父子关系/时长，并过滤线程 TID 与僵尸进程。"""

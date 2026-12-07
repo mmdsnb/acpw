@@ -157,7 +157,9 @@ class _StubBackendProc:
 
 
 def test_handoff_does_not_duplicate_current_prompt(tmp_path: Path) -> None:
-    """崩溃重建时，handoff 只包含此前历史，不会把当前新消息重复注入一遍。"""
+    """崩溃重建时，handoff 搭便车拼在当前消息前一次发出，不空跑确认轮也不重复注入当前新消息。"""
+    from acpw.proxy.agent import HANDOFF_FOOTER
+
     store = Store(tmp_path / "acpw.db")
     agent = ProxyAgent([Backend("a", ["echo"])], store)
     agent.on_connect(_StubClient())
@@ -173,12 +175,19 @@ def test_handoff_does_not_duplicate_current_prompt(tmp_path: Path) -> None:
 
         resp = await agent.prompt("acpw-1", [TextContentBlock(text="second-turn")])
         assert resp.stop_reason == "end_turn"
+        assert len(backend_client.prompt_calls) == 1
+        combined = backend_client.prompt_calls[0][1]
+        assert HANDOFF_FOOTER in combined
+        history_part, current_part = combined.split(HANDOFF_FOOTER, 1)
+        assert "用户: first-turn" in history_part
+        assert "second-turn" not in history_part
+        assert current_part == "second-turn"
+
+        # 下一轮不再重复携带 handoff
+        resp2 = await agent.prompt("acpw-1", [TextContentBlock(text="third-turn")])
+        assert resp2.stop_reason == "end_turn"
         assert len(backend_client.prompt_calls) == 2
-        handoff_text = backend_client.prompt_calls[0][1]
-        actual_text = backend_client.prompt_calls[1][1]
-        assert "用户: first-turn" in handoff_text
-        assert "second-turn" not in handoff_text
-        assert actual_text == "second-turn"
+        assert backend_client.prompt_calls[1][1] == "third-turn"
         await agent.shutdown()
 
     asyncio.run(run())
@@ -1004,7 +1013,14 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
     store = Store(tmp_path / "acpw.db")
     client = _StubClient()
     store.cache_models("a", {"option_id": "model", "current": "m1", "options": [{"value": "m1", "name": "M1"}]})
-    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+    store.cache_models(
+        "b",
+        {
+            "option_id": "model",
+            "current": "b0",
+            "options": [{"value": "b0", "name": "B0"}, {"value": "b1", "name": "B1"}],
+        },
+    )
 
     class _SwitchBackendClient(_StubBackendClient):
         def __init__(self, proxy: ProxyAgent, *, cmds: list[AvailableCommand], **kw: Any) -> None:
@@ -1024,7 +1040,7 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
     agent.on_connect(client)
 
     bc_a = _SwitchBackendClient(agent, cmds=[AvailableCommand(name="old_only", description="a")], models=["m1"])
-    bc_b = _SwitchBackendClient(agent, cmds=[AvailableCommand(name="new_cmd", description="b")], models=["b1"])
+    bc_b = _SwitchBackendClient(agent, cmds=[AvailableCommand(name="new_cmd", description="b")], models=["b0", "b1"])
 
     class _Proc(_StubBackendProc):
         async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
@@ -1072,7 +1088,14 @@ def test_backend_proxy_and_env_isolated_per_backend_and_probe(
 
     store = Store(tmp_path / "acpw.db")
     store.cache_models("a", {"option_id": "model", "current": "m1", "options": [{"value": "m1", "name": "M1"}]})
-    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+    store.cache_models(
+        "b",
+        {
+            "option_id": "model",
+            "current": "b0",
+            "options": [{"value": "b0", "name": "B0"}, {"value": "b1", "name": "B1"}],
+        },
+    )
 
     be_a = Backend("a", ["a"], proxy="http://127.0.0.1:7890", env={"TAG": "A"})
     be_b = Backend("b", ["b"], env={"TAG": "B"})
@@ -1426,8 +1449,6 @@ def test_acpw_sync_alias_binding_auto_switch_and_unbind(tmp_path: Path, monkeypa
         async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
             text = "".join(getattr(b, "text", "") for b in prompt)
             prompts_by_backend[self.name].append(text)
-            if "你正在接续一个被中断或切换后端的会话" in text:
-                return PromptResponse(stop_reason="end_turn")
             await self._proxy.forward_update(
                 session_id,
                 AgentMessageChunk(content=TextContentBlock(text=f"[{self.name}/{self._current_model}] 收到: {text}")),
@@ -1496,16 +1517,19 @@ def test_acpw_sync_alias_binding_auto_switch_and_unbind(tmp_path: Path, monkeypa
         assert "最近 5 条消息" in notice
         assert "用户消息1" not in notice
         assert "助手回复1" in notice and "助手回复3" in notice
-        # 后端 b 收到了交接历史
-        assert any("用户消息3" in p for p in prompts_by_backend["b"])
+        # /acpw:sync 零空转 LLM 往返，交接历史延迟搭便车到下一条真实用户消息
+        assert prompts_by_backend["b"] == []
 
-        # 4) 在 Zed (zed_vsid) 继续对话：消息落库到 root，回复仍发给 zed_vsid
+        # 4) 在 Zed (zed_vsid) 继续对话：单次请求携带交接历史与新消息，消息落库到 root，回复仍发给 zed_vsid
         client_zed.updates.clear()
         resp = await agent_zed.prompt(zed_vsid, [TextContentBlock(text="Zed 续聊消息")])
         assert resp.stop_reason == "end_turn"
+        assert len(prompts_by_backend["b"]) == 1
+        assert "用户消息3" in prompts_by_backend["b"][0] and prompts_by_backend["b"][0].endswith("Zed 续聊消息")
         assert store.last_turn(root) == 4
         assert store.history(root)[-2] == ("user", "Zed 续聊消息")
-        assert "[b/b-pro] 收到: Zed 续聊消息" in store.history(root)[-1][1]
+        last_reply = store.history(root)[-1][1]
+        assert last_reply.startswith("[b/b-pro] 收到: ") and last_reply.endswith("Zed 续聊消息")
         # /acpw:sync 不会在 session/list 中暴露重复别名
         listed = await agent_zed.list_sessions()
         listed_ids = [s.session_id for s in listed.sessions]
@@ -2109,13 +2133,18 @@ def test_load_and_resume_session_rebuilds_on_mcp_changes(tmp_path: Path, monkeyp
         assert spawn_count == 1
         assert len(all_new_sessions) == 1
 
-        # 2. load_session 新增 dbx → 同进程重建 + 释放旧 bsid + 注入 handoff，不重启进程
+        # 2. load_session 新增 dbx → 同进程重建 + 释放旧 bsid（零空转 LLM 往返，handoff 搭便车到下一轮）
+        prompt_count_before = len(all_prompts)
         await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1, s2])
         assert spawn_count == 1
         assert len(all_new_sessions) == 2
         assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files", "dbx"]
         assert closed_bsids == ["b-1"]
-        assert any("第一轮问题" in text for _, bsid, text in all_prompts if bsid == "b-2")
+        assert len(all_prompts) == prompt_count_before
+        await agent.prompt(vsid, [TextContentBlock(text="新增后提问")])
+        assert len(all_prompts) == prompt_count_before + 1
+        assert all_prompts[-1][1] == "b-2"
+        assert "第一轮问题" in all_prompts[-1][2] and all_prompts[-1][2].endswith("新增后提问")
 
         # 3. 仅顺序变化（[s2, s1]）→ 视为等价，不触发重建
         await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s2, s1])
@@ -2129,13 +2158,18 @@ def test_load_and_resume_session_rebuilds_on_mcp_changes(tmp_path: Path, monkeyp
         assert all_new_sessions[-1][1]["mcp_servers"][1].url == "http://127.0.0.1:8084/mcp/dbx-v2"
         assert closed_bsids == ["b-1", "b-2"]
 
-        # 5. 删除 dbx → 重启后端进程清除目录级残留，并在新进程以 [s1] 重建 + handoff
+        # 5. 删除 dbx → 重启后端进程清除目录级残留（零空转 LLM 往返），下一条 prompt 在新进程单次合并交接
+        prompt_count_before = len(all_prompts)
         await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1])
         assert spawn_count == 2
         assert len(all_new_sessions) == 4
         assert all_new_sessions[-1][0] == 2
         assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files"]
-        assert any("第一轮问题" in text for gen, _, text in all_prompts if gen == 2)
+        assert len(all_prompts) == prompt_count_before
+        await agent.prompt(vsid, [TextContentBlock(text="删减后提问")])
+        assert len(all_prompts) == prompt_count_before + 1
+        assert all_prompts[-1][0] == 2
+        assert "第一轮问题" in all_prompts[-1][2] and all_prompts[-1][2].endswith("删减后提问")
 
         # 6. resume_session 新增 MCP 同样触发重建
         await agent.resume_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1, s2])
@@ -2153,6 +2187,197 @@ def test_load_and_resume_session_rebuilds_on_mcp_changes(tmp_path: Path, monkeyp
             assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files"]
         finally:
             agent._sessions[other.session_id].busy = False
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_piggyback_handoff_preserved_on_rpc_error_and_skipped_during_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """跨后端切换零空转 LLM 请求；首轮遇 RPC 报错回滚时保留待交接标记，重发时仍带上历史上下文。"""
+    from acp import RequestError
+
+    from acpw.proxy.agent import HANDOFF_FOOTER
+
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    store.cache_models("a", {"option_id": "model", "current": "a1", "options": [{"value": "a1", "name": "A1"}]})
+    store.cache_models("b", {"option_id": "model", "current": "b1", "options": [{"value": "b1", "name": "B1"}]})
+
+    class _FlakyClient(_StubBackendClient):
+        def __init__(self, fail_once: bool = False, **kw: Any) -> None:
+            super().__init__(**kw)
+            self._fail_once = fail_once
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            if self._fail_once:
+                self._fail_once = False
+                raise RequestError(-32000, "auth expired")
+            return await super().prompt(session_id, prompt, **kw)
+
+    bc_a = _FlakyClient(models=["a1"])
+    bc_b = _FlakyClient(fail_once=True, models=["b1"])
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    def fake_proc(cmd: list[str], _proxy: Any) -> _StubBackendProc:
+        return _Proc(bc_b if cmd == ["b"] else bc_a)
+
+    agent = ProxyAgent([Backend("a", ["a"]), Backend("b", ["b"])], store, backend_name="a")
+    agent.on_connect(client)
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", fake_proc)
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        vsid = (await agent.new_session(cwd=str(tmp_path))).session_id
+        await agent.prompt(vsid, [TextContentBlock(text="origin-turn")])
+
+        # 切换到 b：不应发送任何空转 handoff prompt
+        await agent.set_config_option("model", vsid, "b/b1")
+        assert bc_b.prompt_calls == []
+
+        # 首次发消息撞 401 回滚：用户消息被回滚，但 pending_handoff 仍保留
+        with pytest.raises(RequestError) as exc_info:
+            await agent.prompt(vsid, [TextContentBlock(text="retry-me")])
+        assert exc_info.value.code == -32000
+        assert bc_b.prompt_calls == []
+
+        # 再次发送时仍一次性带上 origin-turn 历史与新消息，且不出现重复的 retry-me
+        resp = await agent.prompt(vsid, [TextContentBlock(text="retry-me")])
+        assert resp.stop_reason == "end_turn"
+        assert len(bc_b.prompt_calls) == 1
+        history_part, current_part = bc_b.prompt_calls[0][1].split(HANDOFF_FOOTER, 1)
+        assert "用户: origin-turn" in history_part
+        assert "retry-me" not in history_part
+        assert current_part == "retry-me"
+
+        # 后续轮次不再携带 handoff
+        await agent.prompt(vsid, [TextContentBlock(text="next-turn")])
+        assert len(bc_b.prompt_calls) == 2
+        assert bc_b.prompt_calls[1][1] == "next-turn"
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_skip_redundant_model_set_and_restore_thought_level(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """默认模型一致时跳过冗余 set_config_option；thought_level 按 (会话, 后端) 记忆并在重建/切回时恢复。"""
+    from acp.schema import HttpMcpServer
+
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    store.cache_models(
+        "a",
+        {
+            "option_id": "model",
+            "current": "a1",
+            "options": [{"value": "a1", "name": "A1"}, {"value": "a2", "name": "A2"}],
+        },
+    )
+    store.cache_models(
+        "b",
+        {
+            "option_id": "model",
+            "current": "b1",
+            "options": [{"value": "b1", "name": "B1"}, {"value": "b2", "name": "B2"}],
+        },
+    )
+
+    class _ThoughtBackendClient(_StubBackendClient):
+        def __init__(self, *, models: list[str], tl_id: str, tl_values: list[str]) -> None:
+            super().__init__(models=models)
+            self._tl_id = tl_id
+            self._tl_values = tl_values
+            self._cur_model = models[0]
+            self._cur_tl = tl_values[0]
+
+        def _opts(self) -> list[Any]:
+            return [
+                SessionConfigOptionSelect(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    type="select",
+                    current_value=self._cur_model,
+                    options=[SessionConfigSelectOption(value=m, name=m.upper()) for m in self.models],
+                ),
+                SessionConfigOptionSelect(
+                    id=self._tl_id,
+                    name="Reasoning",
+                    category="thought_level",
+                    type="select",
+                    current_value=self._cur_tl,
+                    options=[SessionConfigSelectOption(value=v, name=v.title()) for v in self._tl_values],
+                ),
+            ]
+
+        async def new_session(self, **kw: Any) -> NewSessionResponse:
+            self._seq += 1
+            self._cur_model = self.models[0]
+            self._cur_tl = self._tl_values[0]
+            self.new_session_calls.append(kw)
+            return NewSessionResponse(session_id=f"{self._tl_id}-{self._seq}", config_options=self._opts())
+
+        async def set_config_option(
+            self, config_id: str, session_id: str, value: str | bool
+        ) -> SetSessionConfigOptionResponse:
+            self.config_calls.append((config_id, session_id, value))
+            if config_id == "model" and isinstance(value, str):
+                self._cur_model = value
+            elif config_id == self._tl_id and isinstance(value, str):
+                self._cur_tl = value
+            return SetSessionConfigOptionResponse(config_options=self._opts())
+
+    bc_a = _ThoughtBackendClient(models=["a1", "a2"], tl_id="effort", tl_values=["medium", "high", "max"])
+    bc_b = _ThoughtBackendClient(models=["b1", "b2"], tl_id="thought_level", tl_values=["low", "medium", "high"])
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    def fake_proc(cmd: list[str], _proxy: Any) -> _StubBackendProc:
+        return _Proc(bc_b if cmd == ["b"] else bc_a)
+
+    agent = ProxyAgent([Backend("a", ["a"]), Backend("b", ["b"])], store, backend_name="a")
+    agent.on_connect(client)
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", fake_proc)
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        vsid = (await agent.new_session(cwd=str(tmp_path))).session_id
+
+        # 1. 在后端 a 上把 thought_level 设为 high（对外统一 ID thought_level，内部翻译为 effort）
+        await agent.set_config_option("thought_level", vsid, "high")
+        assert store.thought_level(vsid, "a") == "high"
+        bc_a.config_calls.clear()
+
+        # 2. MCP 变更触发重建：默认模型仍是 a1 → 跳过冗余 model RPC，仅恢复 effort=high
+        s1 = HttpMcpServer(name="dbx", url="http://127.0.0.1:8084/mcp/dbx", headers=[])
+        loaded = await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1])
+        assert bc_a.config_calls == [("effort", "effort-2", "high")]
+        tl_opt = next(o for o in loaded.config_options or [] if getattr(o, "category", None) == "thought_level")
+        assert tl_opt.id == "thought_level" and tl_opt.current_value == "high"
+
+        # 3. 切到后端 b 的默认模型 b1：跳过冗余 model RPC；随后把 b 的 thought_level 设为 high
+        await agent.set_config_option("model", vsid, "b/b1")
+        assert bc_b.config_calls == []
+        await agent.set_config_option("thought_level", vsid, "high")
+        assert store.thought_level(vsid, "b") == "high"
+
+        # 4. 切回后端 a 的默认模型 a1：跳过冗余 model RPC，并自动恢复 a 之前记住的 effort=high
+        bc_a.config_calls.clear()
+        sw_back = await agent.set_config_option("model", vsid, "a/a1")
+        assert bc_a.config_calls == [("effort", "effort-3", "high")]
+        tl_back = next(o for o in sw_back.config_options or [] if getattr(o, "category", None) == "thought_level")
+        assert tl_back.current_value == "high"
 
         await agent.shutdown()
 

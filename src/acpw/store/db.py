@@ -114,6 +114,12 @@ class Store:
                 value TEXT NOT NULL,
                 PRIMARY KEY (vsid, backend)
             );
+            CREATE TABLE IF NOT EXISTS thought_choices(
+                vsid TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                value TEXT NOT NULL,
+                PRIMARY KEY (vsid, backend)
+            );
             CREATE TABLE IF NOT EXISTS session_aliases(
                 alias_vsid TEXT PRIMARY KEY,
                 canonical_vsid TEXT NOT NULL,
@@ -300,7 +306,7 @@ class Store:
             )
 
         # 清理新建会话时的空占位行，避免在 sessions/activity 中出现重复会话
-        for table in ("messages", "turns", "compactions", "model_choices", "activity", "sessions"):
+        for table in ("messages", "turns", "compactions", "model_choices", "thought_choices", "activity", "sessions"):
             self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (alias_vsid,))
 
         self._db.execute(
@@ -747,6 +753,18 @@ class Store:
         )
         self._db.commit()
 
+    def thought_level(self, vsid: str, backend: str) -> str | None:
+        row = self._db.execute(
+            "SELECT value FROM thought_choices WHERE vsid=? AND backend=?", (vsid, backend)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def set_thought_level(self, vsid: str, backend: str, value: str) -> None:
+        self._db.execute(
+            "INSERT OR REPLACE INTO thought_choices(vsid, backend, value) VALUES(?,?,?)", (vsid, backend, value)
+        )
+        self._db.commit()
+
     def touch(
         self,
         vsid: str,
@@ -870,7 +888,7 @@ class Store:
 
     def purge(self, vsids: list[str]) -> None:
         for vsid in vsids:
-            for table in ("messages", "turns", "compactions", "model_choices", "activity"):
+            for table in ("messages", "turns", "compactions", "model_choices", "thought_choices", "activity"):
                 self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (vsid,))
             self._db.execute("DELETE FROM session_aliases WHERE canonical_vsid = ? OR alias_vsid = ?", (vsid, vsid))
             self._db.execute("DELETE FROM endpoint_activity WHERE canonical_vsid = ? OR client_vsid = ?", (vsid, vsid))

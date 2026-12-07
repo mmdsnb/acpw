@@ -1341,20 +1341,22 @@ def _status_overview(
                 if vsid not in non_empty:
                     empty_sessions += 1
                 endpoints = store.session_endpoints(vsid)
-                active_ids = [ep.vsid for ep in endpoints] or [vsid]
-                live_pids: set[int] = set()
+                live_by_pid: dict[int, list[str]] = {}
                 for ep in endpoints:
                     if ep.pid > 0 and _alive(ep.pid):
-                        live_pids.add(ep.pid)
-                if pid > 0 and _alive(pid):
-                    live_pids.add(pid)
-                if live_pids:
+                        ep_bucket = live_by_pid.setdefault(ep.pid, [])
+                        if ep.vsid not in ep_bucket:
+                            ep_bucket.append(ep.vsid)
+                if pid > 0 and _alive(pid) and pid not in live_by_pid:
+                    fallback_id = endpoints[0].vsid if endpoints else vsid
+                    live_by_pid[pid] = [fallback_id]
+                if live_by_pid:
                     alive_sessions += 1
-                    display_id = active_ids[0]
-                    for lp in live_pids:
+                    for lp, ep_ids in live_by_pid.items():
                         bucket = db_pid_sessions.setdefault(lp, [])
-                        if display_id not in bucket:
-                            bucket.append(display_id)
+                        for eid in ep_ids:
+                            if eid not in bucket:
+                                bucket.append(eid)
 
     # 1) 头部：版本、数据库与配置
     print(_ansi(f"ACPW {__version__}", "1", color))

@@ -160,11 +160,11 @@ def test_rebuild_after_death(tmp_path: Path) -> None:
     assert sid == "acpw-1"
     client = ProbeClient()
     client.updates = updates
-    assert any(t.startswith("ok: two") for t in texts(client))
+    assert any(t.startswith("ok: ") and t.endswith("two") for t in texts(client))
 
     history = Store(tmp_path / "acpw.db").history("acpw-1")
     assert ("user", "one") in history
-    assert any(role == "assistant" and text.startswith("ok: two") for role, text in history)
+    assert any(role == "assistant" and text.startswith("ok: ") and text.endswith("two") for role, text in history)
 
 
 def test_model_options_aggregate_across_backends(tmp_path: Path) -> None:
@@ -232,7 +232,7 @@ def test_silent_backend_is_killed(tmp_path: Path) -> None:
     client = ProbeClient()
     client.updates = updates
     assert any("中断" in t for t in texts(client))
-    assert "ok: hi" in texts(client)
+    assert any(t.startswith("ok: ") and t.endswith("hi") for t in texts(client))
     assert sid == "acpw-1"
 
 
@@ -385,7 +385,8 @@ def test_handoff_uses_summary_plus_tail(tmp_path: Path) -> None:
     assert second.stop_reason == "end_turn"
     client = ProbeClient()
     client.updates = updates
-    assert "ok: three" in texts(client)
+    reply_texts = texts(client)
+    assert any(t.startswith("ok: ") and t.endswith("three") for t in reply_texts)
 
     entries = sink.read_text().split("---8<---\n")
     handoff = [e for e in entries if "你正在接续" in e]
@@ -396,3 +397,4 @@ def test_handoff_uses_summary_plus_tail(tmp_path: Path) -> None:
     assert "助手: compacted" in handoff[0]
     assert "用户: die" in handoff[0]
     assert "用户: compact" not in handoff[0]
+    assert handoff[0].strip().endswith("three")
