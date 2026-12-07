@@ -123,6 +123,7 @@ flowchart LR
 | `ACPW_REQUEST_TIMEOUT` | Timeout (seconds) for non-prompt backend requests | `120` |
 | `ACPW_STALL_TIMEOUT` | Max backend silence (seconds) during a turn | `600` |
 | `ACPW_HANDOFF_MAX_CHARS` | Max characters of history injected on handoff | `120000` |
+| `ACPW_HANDOFF_MAX_BYTES` | Max UTF-8 bytes for piggyback handoff + current prompt | `160000` |
 | `ACPW_LOAD_MAX_TURNS` | Recent turns replayed to client on `session/load` (`0` for all) | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | Timeout (seconds) for bridged local tool calls | `25` |
 | `ACPW_USAGE_TIMEOUT` | Timeout (seconds) for `acpw usage` / `/acpw:usage` commands | `20` |

@@ -123,6 +123,7 @@ flowchart LR
 | `ACPW_REQUEST_TIMEOUT` | 非对话类后端请求超时（秒） | `120` |
 | `ACPW_STALL_TIMEOUT` | 单轮对话后端静默超时（秒） | `600` |
 | `ACPW_HANDOFF_MAX_CHARS` | 交接历史最大字符数 | `120000` |
+| `ACPW_HANDOFF_MAX_BYTES` | 搭便车交接单轮最大 UTF-8 字节数（含当前提问） | `160000` |
 | `ACPW_LOAD_MAX_TURNS` | `session/load` 向前端回放的最近轮数（`0` 为全量） | `10` |
 | `ACPW_BRIDGE_RPC_TIMEOUT` | 远程桥接工具调用超时（秒） | `25` |
 | `ACPW_USAGE_TIMEOUT` | `acpw usage` / `/acpw:usage` 查询命令超时（秒） | `20` |

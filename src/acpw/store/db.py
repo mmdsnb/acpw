@@ -120,6 +120,15 @@ class Store:
                 value TEXT NOT NULL,
                 PRIMARY KEY (vsid, backend)
             );
+            CREATE TABLE IF NOT EXISTS backend_sessions(
+                vsid TEXT NOT NULL,
+                backend TEXT NOT NULL,
+                bsid TEXT NOT NULL,
+                turn INTEGER NOT NULL,
+                mcp_names TEXT NOT NULL DEFAULT '[]',
+                ts REAL NOT NULL,
+                PRIMARY KEY (vsid, backend)
+            );
             CREATE TABLE IF NOT EXISTS session_aliases(
                 alias_vsid TEXT PRIMARY KEY,
                 canonical_vsid TEXT NOT NULL,
@@ -306,7 +315,16 @@ class Store:
             )
 
         # 清理新建会话时的空占位行，避免在 sessions/activity 中出现重复会话
-        for table in ("messages", "turns", "compactions", "model_choices", "thought_choices", "activity", "sessions"):
+        for table in (
+            "messages",
+            "turns",
+            "compactions",
+            "model_choices",
+            "thought_choices",
+            "backend_sessions",
+            "activity",
+            "sessions",
+        ):
             self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (alias_vsid,))
 
         self._db.execute(
@@ -765,6 +783,41 @@ class Store:
         )
         self._db.commit()
 
+    def backend_session(self, vsid: str, backend: str) -> tuple[str, int, list[str]] | None:
+        row = self._db.execute(
+            "SELECT bsid, turn, mcp_names FROM backend_sessions WHERE vsid=? AND backend=?",
+            (vsid, backend),
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            names = [str(x) for x in json.loads(str(row[2]))]
+        except ValueError:
+            names = []
+        return str(row[0]), int(row[1]), names
+
+    def set_backend_session(
+        self,
+        vsid: str,
+        backend: str,
+        bsid: str,
+        turn: int,
+        mcp_names: Sequence[str] | None = None,
+    ) -> None:
+        encoded = json.dumps([str(x) for x in (mcp_names or ())], ensure_ascii=False)
+        self._db.execute(
+            "INSERT OR REPLACE INTO backend_sessions(vsid, backend, bsid, turn, mcp_names, ts) VALUES(?,?,?,?,?,?)",
+            (vsid, backend, bsid, turn, encoded, time.time()),
+        )
+        self._db.commit()
+
+    def clear_backend_session(self, vsid: str, backend: str | None = None) -> None:
+        if backend is None:
+            self._db.execute("DELETE FROM backend_sessions WHERE vsid=?", (vsid,))
+        else:
+            self._db.execute("DELETE FROM backend_sessions WHERE vsid=? AND backend=?", (vsid, backend))
+        self._db.commit()
+
     def touch(
         self,
         vsid: str,
@@ -888,7 +941,15 @@ class Store:
 
     def purge(self, vsids: list[str]) -> None:
         for vsid in vsids:
-            for table in ("messages", "turns", "compactions", "model_choices", "thought_choices", "activity"):
+            for table in (
+                "messages",
+                "turns",
+                "compactions",
+                "model_choices",
+                "thought_choices",
+                "backend_sessions",
+                "activity",
+            ):
                 self._db.execute(f"DELETE FROM {table} WHERE vsid = ?", (vsid,))
             self._db.execute("DELETE FROM session_aliases WHERE canonical_vsid = ? OR alias_vsid = ?", (vsid, vsid))
             self._db.execute("DELETE FROM endpoint_activity WHERE canonical_vsid = ? OR client_vsid = ?", (vsid, vsid))

@@ -7,7 +7,7 @@ import re
 import shlex
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -247,6 +247,7 @@ class ProxyAgent:
         self._request_timeout = float(os.environ.get("ACPW_REQUEST_TIMEOUT", "120"))
         self._stall_timeout = float(os.environ.get("ACPW_STALL_TIMEOUT", "600"))
         self._handoff_max_chars = int(os.environ.get("ACPW_HANDOFF_MAX_CHARS", "120000"))
+        self._handoff_max_bytes = int(os.environ.get("ACPW_HANDOFF_MAX_BYTES", "160000"))
         self._load_max_turns = int(os.environ.get("ACPW_LOAD_MAX_TURNS", "10"))
         self._probe_failed: dict[str, float] = {}
         self._probe_task: asyncio.Task[None] | None = None
@@ -349,6 +350,7 @@ class ProxyAgent:
             self._sessions[vsid] = sess
             created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
+            self._save_backend_session(sess, turn=0)
             sess.native_modes = created.modes
             sess.native_config_options = list(created.config_options) if created.config_options is not None else None
             self._touch(vsid)
@@ -589,7 +591,7 @@ class ProxyAgent:
             try:
                 # 先确保会话已建立，再在落库前构造交接前缀，避免当前指令在交接中被重复注入
                 await self._ensure_session(session_id)
-                handoff_prefix = self._build_prompt_prefix(sess)
+                handoff_prefix = self._build_prompt_prefix(sess, prompt)
                 self._store.add_message(canonical, turn, "user", stored_text)
                 saved = True
                 self._touch(session_id)
@@ -621,6 +623,8 @@ class ProxyAgent:
                         sess.pending_handoff = False
                         sess.pending_system_prompt = None
                     self._flush_assistant(sess)
+                    if sess.bsid is not None and sess.turn == turn:
+                        self._save_backend_session(sess, turn=turn)
                 raise
         finally:
             sess.busy = False
@@ -629,6 +633,7 @@ class ProxyAgent:
         if resp.usage is not None:
             sess.last_prompt_usage = resp.usage
         self._store.record_turn(canonical, turn, resp.stop_reason)
+        self._save_backend_session(sess, turn=turn)
         self._touch(session_id)
         return resp
 
@@ -1591,6 +1596,7 @@ class ProxyAgent:
         sess.pending_break = False
         sess.yolo = False
         await self._reset_remote_session(sess, delete_remote=False)
+        self._store.clear_backend_session(canonical, self._name)
         sess.needs_rebuild = True
 
         prev_backend = self._name
@@ -1674,6 +1680,7 @@ class ProxyAgent:
         sess.assistant_buf.clear()
         sess.pending_break = False
         await self._reset_remote_session(sess, delete_remote=False)
+        self._store.clear_backend_session(canonical, self._name)
         sess.needs_rebuild = True
         preview = " ".join(retry_text.split())
         if len(preview) > 60:
@@ -1977,10 +1984,10 @@ class ProxyAgent:
             return extra, False
         return [*(extra or []), entry], True
 
-    async def _new_session(
-        self, backend: BackendProcess, name: str, sess: _Session, *, timeout: float | None = None
-    ) -> Any:
-        """new_session 统一入口：按后端能力适配 system_prompt 并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
+    async def _prepare_session_call(
+        self, backend: BackendProcess, name: str, sess: _Session
+    ) -> tuple[Any, bool, Callable[[bool], tuple[dict[str, Any], str | None]]]:
+        """构造 new_session / resume_session 共用的 MCP 列表、bridge 降级与 system_prompt 参数。"""
         extra = sess.mcp_servers
         mcp, has_bridge = await self._mcp_servers(name, sess.vsid, extra)
         bridge_cfg = self._backends[name].bridge if name in self._backends else None
@@ -2000,8 +2007,17 @@ class ProxyAgent:
                 if append_text:
                     kw["antigravity"] = {"systemPrompt": {"append": append_text}}
                 return kw, None
-            # 后端未声明任何 system_prompt 能力：不在 new_session 里传未知参数，留给 handoff 或首轮 prompt 兜底
+            # 后端未声明任何 system_prompt 能力：不在创建/恢复会话时传未知参数，留给 handoff 或首轮 prompt 兜底
             return kw, append_text
+
+        return mcp, has_bridge, build_kwargs
+
+    async def _new_session(
+        self, backend: BackendProcess, name: str, sess: _Session, *, timeout: float | None = None
+    ) -> Any:
+        """new_session 统一入口：按后端能力适配 system_prompt 并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
+        extra = sess.mcp_servers
+        mcp, has_bridge, build_kwargs = await self._prepare_session_call(backend, name, sess)
 
         async def attempt(servers: Any, use_bridge: bool) -> Any:
             kw, pending_sp = build_kwargs(use_bridge)
@@ -2027,6 +2043,49 @@ class ProxyAgent:
             log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
             await self._bridges.close(name)
             return await attempt(extra, False)
+
+    def _supports_resume(self, backend: BackendProcess) -> bool:
+        init_resp = getattr(backend, "init_response", None)
+        caps = getattr(init_resp, "agent_capabilities", None)
+        sc = getattr(caps, "session_capabilities", None)
+        return bool(sc is not None and getattr(sc, "resume", None) is not None)
+
+    async def _try_resume_session(
+        self, backend: BackendProcess, name: str, sess: _Session, bsid: str
+    ) -> Any | None:
+        """重启或闲置重连时优先尝试 resume 原后端会话；接不上时清理失效映射并退回重建。"""
+        if not self._supports_resume(backend):
+            return None
+        extra = sess.mcp_servers
+        mcp, has_bridge, build_kwargs = await self._prepare_session_call(backend, name, sess)
+
+        async def attempt(servers: Any, use_bridge: bool) -> Any:
+            kw, pending_sp = build_kwargs(use_bridge)
+            with self._suppress(bsid):
+                resumed = await self._call(
+                    lambda: backend.client.resume_session(session_id=bsid, mcp_servers=servers, **kw),
+                    locked=True,
+                )
+            sess.pending_system_prompt = pending_sp
+            return resumed
+
+        try:
+            return await attempt(mcp, has_bridge)
+        except BackendGone:
+            raise
+        except Exception as exc:
+            if has_bridge:
+                log(f"resume_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
+                await self._bridges.close(name)
+                try:
+                    return await attempt(extra, False)
+                except BackendGone:
+                    raise
+                except Exception as exc2:
+                    exc = exc2
+            log(f"resume_session {sess.canonical_vsid} ({bsid}) on {name} failed: {exc!r}; falling back to rebuild")
+            self._store.clear_backend_session(sess.canonical_vsid, name)
+            return None
 
     async def _align_backend_for_restore(self, vsid: str, *, force: bool = False) -> None:
         """恢复已有会话时优先切回该会话上次使用的后端，避免被全局 last_backend 串台。"""
@@ -2071,31 +2130,74 @@ class ProxyAgent:
             if sess.bsid is not None and not sess.needs_rebuild:
                 return
             old_bsid = sess.bsid
-            created = await self._new_session(backend, self._name, sess)
-            self._bind(sess, created.session_id)
-            close_task = (
-                asyncio.create_task(self._close_bsid(backend, old_bsid))
-                if old_bsid is not None and old_bsid != created.session_id
-                else None
-            )
-            sess.native_modes = created.modes
-            sess.native_config_options = list(created.config_options) if created.config_options is not None else None
-            sess.needs_rebuild = False
-            sess.pending_handoff = True
-            self._seed_catalog(self._name, created.config_options)
+            db_turn = self._store.last_turn(canonical)
+            resumed: Any = None
+            saved_bs = self._store.backend_session(canonical, self._name)
+            if (
+                not sess.needs_rebuild
+                and old_bsid is None
+                and db_turn > 0
+                and saved_bs is not None
+                and self._store.session_backend(canonical) == self._name
+                and saved_bs[1] == db_turn
+                and saved_bs[2] == _mcp_server_names(sess.mcp_servers)
+            ):
+                resumed = await self._try_resume_session(backend, self._name, sess, saved_bs[0])
+
+            close_task: asyncio.Task[None] | None = None
+            if resumed is not None and saved_bs is not None:
+                active_bsid = saved_bs[0]
+                self._bind(sess, active_bsid)
+                sess.native_modes = resumed.modes
+                sess.native_config_options = (
+                    list(resumed.config_options) if resumed.config_options is not None else None
+                )
+                sess.needs_rebuild = False
+                sess.pending_handoff = False
+                self._seed_catalog(self._name, resumed.config_options)
+                log(f"resumed backend session {canonical} -> {active_bsid} ({self._name})")
+            else:
+                created = await self._new_session(backend, self._name, sess)
+                active_bsid = created.session_id
+                self._bind(sess, active_bsid)
+                close_task = (
+                    asyncio.create_task(self._close_bsid(backend, old_bsid))
+                    if old_bsid is not None and old_bsid != active_bsid
+                    else None
+                )
+                sess.native_modes = created.modes
+                sess.native_config_options = (
+                    list(created.config_options) if created.config_options is not None else None
+                )
+                sess.needs_rebuild = False
+                sess.pending_handoff = True
+                self._seed_catalog(self._name, created.config_options)
+
+            self._save_backend_session(sess, turn=db_turn)
             try:
-                with self._suppress(created.session_id):
-                    await self._apply_choice(canonical, created.session_id, sess=sess)
-                    self._record_default_model(canonical, self._name, created.config_options)
-                    await self._apply_thought_level(canonical, created.session_id, sess=sess)
-                    await self._reconcile_mode_after_create(sess, backend, created.session_id, push_update=False)
+                with self._suppress(active_bsid):
+                    await self._apply_choice(canonical, active_bsid, sess=sess)
+                    self._record_default_model(canonical, self._name, sess.native_config_options)
+                    await self._apply_thought_level(canonical, active_bsid, sess=sess)
+                    await self._reconcile_mode_after_create(sess, backend, active_bsid, push_update=False)
             finally:
                 if close_task is not None:
                     with contextlib.suppress(Exception):
                         await close_task
-            sess.turn = max(sess.turn, self._store.last_turn(canonical))
-            if sess.commands_sent and created.session_id in self._pending_commands:
-                await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))
+            sess.turn = max(sess.turn, db_turn)
+            if sess.commands_sent and active_bsid in self._pending_commands:
+                await self._push_commands(sess, self._pending_commands.pop(active_bsid, None))
+
+    def _save_backend_session(self, sess: _Session, *, turn: int) -> None:
+        if sess.bsid is None:
+            return
+        self._store.set_backend_session(
+            sess.canonical_vsid,
+            self._name,
+            sess.bsid,
+            turn,
+            _mcp_server_names(sess.mcp_servers),
+        )
 
     def _bind(self, sess: _Session, bsid: str) -> None:
         if sess.bsid is not None and sess.bsid != bsid:
@@ -2103,35 +2205,64 @@ class ProxyAgent:
         sess.bsid = bsid
         self._b2v[bsid] = sess.vsid
 
-    def _build_prompt_prefix(self, sess: _Session) -> str | None:
+    def _build_prompt_prefix(self, sess: _Session, prompt: Sequence[Any] | None = None) -> str | None:
         """构造搭便车到下一条真实用户消息前的系统指令与历史交接上下文，避免空跑一轮 LLM。"""
         parts: list[str] = []
         if sess.pending_system_prompt:
             parts.append(f"【系统指令】\n{sess.pending_system_prompt}\n\n")
         if sess.pending_handoff:
             canonical = sess.canonical_vsid
-            material = self._handoff_material(canonical)
-            if material is not None:
-                compacted = self._store.latest_completed(canonical) is not None
-                log(
-                    f"piggyback handoff for {canonical} "
-                    f"({'summary+tail' if compacted else 'full history'} -> {sess.bsid})"
-                )
-                parts.append(f"{HANDOFF_HEADER}{material}{HANDOFF_FOOTER}")
+            prompt_bytes = sum(
+                len(text.encode("utf-8"))
+                for block in (prompt or ())
+                if isinstance(text := getattr(block, "text", None), str)
+            )
+            overhead_bytes = (
+                sum(len(p.encode("utf-8")) for p in parts)
+                + len(HANDOFF_HEADER.encode("utf-8"))
+                + len(HANDOFF_FOOTER.encode("utf-8"))
+                + prompt_bytes
+            )
+            max_bytes = max(0, self._handoff_max_bytes - overhead_bytes) if self._handoff_max_bytes > 0 else None
+            if max_bytes is None or max_bytes > 128:
+                material = self._handoff_material(canonical, max_bytes=max_bytes)
+                if material is not None:
+                    compacted = self._store.latest_completed(canonical) is not None
+                    log(
+                        f"piggyback handoff for {canonical} "
+                        f"({'summary+tail' if compacted else 'full history'} -> {sess.bsid})"
+                    )
+                    parts.append(f"{HANDOFF_HEADER}{material}{HANDOFF_FOOTER}")
         return "".join(parts) if parts else None
 
-    def _handoff_material(self, vsid: str) -> str | None:
+    def _handoff_material(self, vsid: str, max_bytes: int | None = None) -> str | None:
         compacted = self._store.latest_completed(vsid)
         if compacted is not None:
             summary, anchor = compacted
             tail = _coalesce(self._store.history(vsid, after_id=anchor))
-            parts = [f"【历史压缩摘要】\n{summary}"]
+            summary_part = f"【历史压缩摘要】\n{summary}"
+            if max_bytes is not None and max_bytes > 0 and len(summary_part.encode("utf-8")) >= max_bytes:
+                return _tail_utf8_bytes(summary_part, max_bytes)
+            if self._handoff_max_chars > 0 and len(summary_part) >= self._handoff_max_chars:
+                return summary_part[-self._handoff_max_chars :]
+            parts = [summary_part]
             if tail:
-                budget = max(1000, self._handoff_max_chars - len(parts[0]) - 64)
-                parts.append("【压缩之后的对话】\n" + _truncate_transcript(tail, budget))
+                tail_header = "\n\n【压缩之后的对话】\n"
+                char_budget = (
+                    max(0, self._handoff_max_chars - len(summary_part) - len(tail_header))
+                    if self._handoff_max_chars > 0
+                    else 0
+                )
+                byte_budget = (
+                    max(0, max_bytes - len(summary_part.encode("utf-8")) - len(tail_header.encode("utf-8")))
+                    if max_bytes is not None and max_bytes > 0
+                    else None
+                )
+                if (self._handoff_max_chars <= 0 or char_budget > 64) and (byte_budget is None or byte_budget > 64):
+                    parts.append("【压缩之后的对话】\n" + _truncate_transcript(tail, char_budget, byte_budget))
             return "\n\n".join(parts)
         history = _coalesce(self._store.history(vsid))
-        return _truncate_transcript(history, self._handoff_max_chars) if history else None
+        return _truncate_transcript(history, self._handoff_max_chars, max_bytes) if history else None
 
     def _upgrade_client_caps(self, caps: Any) -> ClientCapabilities:
         """对后端声明 compaction 支持以拿到结构化压缩事件；非 unstable 传输剥离未路由的 unstable 能力。"""
@@ -2446,6 +2577,7 @@ class ProxyAgent:
                 self._b2v.clear()
                 sess.bsid = None
                 self._bind(sess, created.session_id)
+                self._save_backend_session(sess, turn=self._store.last_turn(canonical))
                 sess.native_modes = created.modes
                 sess.native_config_options = list(native)
                 sess.needs_rebuild = False
@@ -2467,6 +2599,7 @@ class ProxyAgent:
         if sess.bsid is not None:
             self._b2v.pop(sess.bsid, None)
             sess.bsid = None
+        self._store.clear_backend_session(sess.canonical_vsid, self._name)
         self._store.record_turn(sess.canonical_vsid, turn, "cancelled")
         await self._notify(sess.vsid, _format_interrupt_notice(reason))
 
@@ -2786,13 +2919,41 @@ def _transcript(rows: list[tuple[str, str]]) -> str:
     return "\n".join(f"{'用户' if role == 'user' else '助手'}: {text}" for role, text in rows)
 
 
-def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int) -> str:
+def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节上限从尾部保留完整字符，避免多字节字符被腰斩。"""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    sliced = raw[-max_bytes:]
+    idx = 0
+    while idx < len(sliced) and 0x80 <= sliced[idx] < 0xC0:
+        idx += 1
+    return sliced[idx:].decode("utf-8")
+
+
+def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int, max_bytes: int | None = None) -> str:
     full = _transcript(rows)
-    if max_chars <= 0 or len(full) <= max_chars:
+    over_chars = max_chars > 0 and len(full) > max_chars
+    over_bytes = max_bytes is not None and max_bytes > 0 and len(full.encode("utf-8")) > max_bytes
+    if not over_chars and not over_bytes:
         return full
     marker = "...[更早的对话已截断]...\n"
-    keep = max(0, max_chars - len(marker))
-    return marker + full[-keep:] if keep else marker.rstrip()
+    marker_bytes = len(marker.encode("utf-8"))
+    if max_bytes is not None and max_bytes > 0 and max_bytes <= marker_bytes:
+        return _tail_utf8_bytes(marker.rstrip(), max_bytes)
+    if max_chars > 0 and max_chars <= len(marker):
+        return marker.rstrip()[:max_chars]
+    tail = full
+    if max_chars > 0:
+        keep = max_chars - len(marker)
+        if len(tail) > keep:
+            tail = tail[-keep:]
+    if max_bytes is not None and max_bytes > 0:
+        keep_bytes = max_bytes - marker_bytes
+        tail = _tail_utf8_bytes(tail, keep_bytes)
+    return marker + tail if tail else marker.rstrip()
 
 
 def _catalog_signature(data: dict[str, Any] | None) -> tuple[Any, Any] | None:
@@ -2836,6 +2997,10 @@ def _mcp_server_map(servers: Any) -> dict[str, Any]:
         key = str(name) if name else f"#{idx}"
         result[key] = dumped
     return result
+
+
+def _mcp_server_names(servers: Any) -> list[str]:
+    return sorted(_mcp_server_map(servers).keys())
 
 
 def _format_session_usage(sess: _Session) -> list[str]:

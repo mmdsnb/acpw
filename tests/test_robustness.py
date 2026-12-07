@@ -26,6 +26,7 @@ from acp.schema import (
     PermissionOption,
     PromptResponse,
     RequestPermissionResponse,
+    ResumeSessionResponse,
     SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
@@ -43,7 +44,7 @@ from acp.schema import (
 
 from acpw.cli import _http_agent_factory
 from acpw.config import Backend, BridgeConfig
-from acpw.proxy.agent import YOLO_MODE_ID, ProxyAgent
+from acpw.proxy.agent import HANDOFF_FOOTER, HANDOFF_HEADER, YOLO_MODE_ID, ProxyAgent
 from acpw.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -2380,5 +2381,178 @@ def test_skip_redundant_model_set_and_restore_thought_level(
         assert tl_back.current_value == "high"
 
         await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_handoff_respects_utf8_byte_budget_and_preserves_user_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """交接历史受 UTF-8 字节上限约束且预扣本轮用户消息体积，防止中文长历史顶爆下游字节截断把最新指令切丢。"""
+    monkeypatch.setenv("ACPW_HANDOFF_MAX_CHARS", "120000")
+    monkeypatch.setenv("ACPW_HANDOFF_MAX_BYTES", "2400")
+
+    db = tmp_path / "acpw.db"
+    store = Store(db)
+    vsid = store.claim_vsid(str(tmp_path))
+    for i in range(1, 25):
+        store.add_message(vsid, i, "user", f"第{i}轮中文需求：" + ("测试内容" * 40))
+        store.add_message(vsid, i, "assistant", f"第{i}轮回复：" + ("处理结果" * 40))
+    store.close()
+
+    client = _StubClient()
+    bc = _StubBackendClient()
+
+    class _Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(protocol_version=PROTOCOL_VERSION)
+            return self.init_response
+
+    agent = ProxyAgent([Backend("a", ["a"])], Store(db))
+    agent.on_connect(client)
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda _c, _p: _Proc(bc))
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid)
+
+        # 1) 全量历史 > 2400 字节：裁剪后总文本（交接前缀 + 最新用户消息）<= 2400 字节，且完整保留最新指令与边界
+        user_msg = "帮我更新一下fmdev中的dbx"
+        await agent.prompt(vsid, [TextContentBlock(text=user_msg)])
+        sent = bc.prompt_calls[-1][1]
+        assert len(sent.encode("utf-8")) <= 2400
+        assert "\ufffd" not in sent
+        assert HANDOFF_FOOTER in sent
+        history_part, current_part = sent.split(HANDOFF_FOOTER, 1)
+        assert current_part == user_msg
+        assert "第24轮回复" in history_part
+        assert "第1轮中文需求" not in history_part
+
+        # 2) 压缩摘要 + 尾部对话同样遵守字节预算；且当用户消息本身接近上限时自动放弃注入以免超限
+        agent._store.apply_compaction(vsid, "c1", status="completed", summary="阶段摘要：" + ("核心结论" * 40))
+        sess = agent._get_session(vsid)
+        sess.pending_handoff = True
+        huge_msg = "x" * 2350
+        await agent.prompt(vsid, [TextContentBlock(text=huge_msg)])
+        assert bc.prompt_calls[-1][1] == huge_msg
+
+        sess.pending_handoff = True
+        normal_msg = "继续下一步"
+        await agent.prompt(vsid, [TextContentBlock(text=normal_msg)])
+        sent_comp = bc.prompt_calls[-1][1]
+        assert len(sent_comp.encode("utf-8")) <= 2400
+        assert "【历史压缩摘要】" in sent_comp
+        assert sent_comp.endswith(f"{HANDOFF_FOOTER}{normal_msg}")
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_reconnect_resumes_persisted_backend_session_and_falls_back_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同后端冷重连优先按库内 bsid 调 resume_session 零交接接回；MCP 集合变化/跨后端推进/resume 失败时自动退回重建。"""
+    from acp.schema import McpServerStdio, SessionCapabilities, SessionResumeCapabilities
+
+    db = tmp_path / "acpw.db"
+    init_with_resume = InitializeResponse(
+        protocol_version=PROTOCOL_VERSION,
+        agent_capabilities=AgentCapabilities(
+            load_session=True,
+            session_capabilities=SessionCapabilities(resume=SessionResumeCapabilities()),
+        ),
+    )
+
+    class _ResumeClient(_StubBackendClient):
+        def __init__(self, *, models: list[str] | None = None, fail_resume: bool = False) -> None:
+            super().__init__(models=models)
+            self.resume_calls: list[dict[str, Any]] = []
+            self.fail_resume = fail_resume
+
+        async def resume_session(self, **kw: Any) -> ResumeSessionResponse:
+            self.resume_calls.append(kw)
+            if self.fail_resume:
+                raise RequestError(-32602, "Invalid session ID")
+            return ResumeSessionResponse(
+                modes=self.modes.model_copy(deep=True) if self.modes is not None else None,
+                config_options=self._config_options(),
+            )
+
+    def make_agent(bc_map: dict[str, _ResumeClient], default_backend: str = "a") -> ProxyAgent:
+        class _Proc(_StubBackendProc):
+            async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+                self.init_response = init_with_resume
+                return init_with_resume
+
+        monkeypatch.setattr(
+            "acpw.proxy.agent.BackendProcess",
+            lambda cmd, _p: _Proc(bc_map[cmd[0]]),
+        )
+        ag = ProxyAgent([Backend("a", ["a"]), Backend("b", ["b"])], Store(db), backend_name=default_backend)
+        ag.on_connect(_StubClient())
+        return ag
+
+    mcp_tok_1 = [McpServerStdio(name="codeg-mcp", command="codeg-mcp", args=["--token", "t1"], env=[])]
+    mcp_tok_2 = [McpServerStdio(name="codeg-mcp", command="codeg-mcp", args=["--token", "t2"], env=[])]
+    mcp_added = [*mcp_tok_2, McpServerStdio(name="dbx", command="dbx", args=[], env=[])]
+
+    async def run() -> None:
+        # 1. 进程 1：创建会话并完成第 1 轮，落盘 bsid=b-1
+        bc1 = _ResumeClient(models=["a1"])
+        ag1 = make_agent({"a": bc1, "b": _ResumeClient(models=["b1"])})
+        await ag1.initialize(protocol_version=PROTOCOL_VERSION)
+        vsid = (await ag1.new_session(cwd=str(tmp_path), mcp_servers=mcp_tok_1)).session_id
+        await ag1.prompt(vsid, [TextContentBlock(text="turn-1")])
+        await ag1.shutdown()
+
+        # 2. 进程 2（模拟闲置断开重连，codeg-mcp 换了新 token）：直接 resume b-1，不新建会话也不注 handoff
+        bc2 = _ResumeClient(models=["a1"])
+        ag2 = make_agent({"a": bc2, "b": _ResumeClient(models=["b1"])})
+        await ag2.initialize(protocol_version=PROTOCOL_VERSION)
+        await ag2.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=mcp_tok_2)
+        assert bc2.new_session_calls == []
+        assert len(bc2.resume_calls) == 1
+        assert bc2.resume_calls[0]["session_id"] == "b-1"
+        assert bc2.resume_calls[0]["mcp_servers"][0].args == ["--token", "t2"]
+        await ag2.prompt(vsid, [TextContentBlock(text="turn-2")])
+        assert bc2.prompt_calls == [("b-1", "turn-2")]
+        await ag2.shutdown()
+
+        # 3. 进程 3：重连时 MCP 新增了 dbx → 不复用 b-1，走重建 + 搭便车 handoff
+        bc3 = _ResumeClient(models=["a1"])
+        ag3 = make_agent({"a": bc3, "b": _ResumeClient(models=["b1"])})
+        await ag3.initialize(protocol_version=PROTOCOL_VERSION)
+        await ag3.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=mcp_added)
+        assert bc3.resume_calls == []
+        assert len(bc3.new_session_calls) == 1
+        await ag3.prompt(vsid, [TextContentBlock(text="turn-3")])
+        assert HANDOFF_HEADER in bc3.prompt_calls[-1][1]
+        assert bc3.prompt_calls[-1][1].endswith(f"{HANDOFF_FOOTER}turn-3")
+        await ag3.shutdown()
+
+        # 4. 进程 4：后端 resume_session 报错（如会话缓存丢失）→ 清失效映射并自动退回 new_session + handoff
+        bc4 = _ResumeClient(models=["a1"], fail_resume=True)
+        ag4 = make_agent({"a": bc4, "b": _ResumeClient(models=["b1"])})
+        await ag4.initialize(protocol_version=PROTOCOL_VERSION)
+        await ag4.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=mcp_added)
+        assert len(bc4.resume_calls) == 1
+        assert len(bc4.new_session_calls) == 1
+        await ag4.prompt(vsid, [TextContentBlock(text="turn-4")])
+        assert HANDOFF_HEADER in bc4.prompt_calls[-1][1]
+        await ag4.shutdown()
+
+        # 5. 进程 5：切去后端 b 推进了一轮后，记录停在 b；delete_session 后清理 backend_sessions
+        bc5_a = _ResumeClient(models=["a1"])
+        bc5_b = _ResumeClient(models=["b1"])
+        ag5 = make_agent({"a": bc5_a, "b": bc5_b})
+        await ag5.initialize(protocol_version=PROTOCOL_VERSION)
+        await ag5.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=mcp_added)
+        await ag5.set_config_option("model", vsid, "b/b1")
+        await ag5.prompt(vsid, [TextContentBlock(text="turn-5-on-b")])
+        assert ag5._store.backend_session(vsid, "b") is not None
+        await ag5.delete_session(vsid)
+        assert ag5._store.backend_session(vsid, "a") is None
+        assert ag5._store.backend_session(vsid, "b") is None
+        await ag5.shutdown()
 
     asyncio.run(run())
