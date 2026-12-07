@@ -9,7 +9,7 @@ resolution-markers = [
 
 [[package]]
 name = "acpw"
-version = "0.0.15"
+version = "0.0.16"
 source = { editable = "." }
 dependencies = [
     { name = "agent-client-protocol", extra = ["http"] },
