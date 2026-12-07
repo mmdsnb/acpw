@@ -2029,3 +2029,131 @@ def test_acpw_export_command_and_backend_pid_injection(tmp_path: Path, monkeypat
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_load_and_resume_session_rebuilds_on_mcp_changes(tmp_path: Path, monkeypatch: Any) -> None:
+    """活跃会话在 load_session / resume_session 时动态增/改/删 MCP 须触发重建或重启后端进程。"""
+    from acp.schema import SessionCloseCapabilities
+
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    spawn_count = 0
+    closed_bsids: list[str] = []
+    all_new_sessions: list[tuple[int, dict[str, Any]]] = []
+    all_prompts: list[tuple[int, str, str]] = []
+
+    class _TrackingBackendClient(_StubBackendClient):
+        def __init__(self, gen: int) -> None:
+            super().__init__()
+            self.gen = gen
+
+        async def new_session(self, **kw: Any) -> NewSessionResponse:
+            resp = await super().new_session(**kw)
+            all_new_sessions.append((self.gen, kw))
+            return resp
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            text = "".join(getattr(b, "text", "") for b in prompt)
+            all_prompts.append((self.gen, session_id, text))
+            await agent.forward_update(
+                session_id,
+                AgentMessageChunk(session_update="agent_message_chunk", content=TextContentBlock(text="ok")),
+            )
+            return PromptResponse(stop_reason="end_turn")
+
+        async def close_session(self, session_id: str, **kw: Any) -> None:
+            closed_bsids.append(session_id)
+
+    class _Proc(_StubBackendProc):
+        def __init__(self, gen: int) -> None:
+            super().__init__(_TrackingBackendClient(gen))
+            self.gen = gen
+
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(
+                    load_session=True,
+                    session_capabilities=SessionCapabilities(close=SessionCloseCapabilities()),
+                ),
+            )
+            return self.init_response
+
+    def make_proc(_cmd: list[str], _proxy: Any) -> _Proc:
+        nonlocal spawn_count
+        spawn_count += 1
+        return _Proc(spawn_count)
+
+    agent = ProxyAgent([Backend("opencode", ["opencode", "acp"])], store, backend_name="opencode")
+    agent.on_connect(client)
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", make_proc)
+
+    s1 = HttpMcpServer(name="octop-files", url="http://127.0.0.1:8084/mcp/files", headers=[])
+    s2 = HttpMcpServer(name="dbx", url="http://127.0.0.1:8084/mcp/dbx", headers=[])
+    s2_v2 = HttpMcpServer(name="dbx", url="http://127.0.0.1:8084/mcp/dbx-v2", headers=[])
+
+    async def run() -> None:
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path), mcp_servers=[s1])
+        vsid = created.session_id
+        assert spawn_count == 1
+        assert len(all_new_sessions) == 1
+        assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files"]
+
+        await agent.prompt(vsid, [TextContentBlock(text="第一轮问题")])
+        assert store.last_turn(vsid) == 1
+
+        # 1. load_session 传入等价 MCP（含 None / 同项）→ 短路不重建
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=None)
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1])
+        assert spawn_count == 1
+        assert len(all_new_sessions) == 1
+
+        # 2. load_session 新增 dbx → 同进程重建 + 释放旧 bsid + 注入 handoff，不重启进程
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1, s2])
+        assert spawn_count == 1
+        assert len(all_new_sessions) == 2
+        assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files", "dbx"]
+        assert closed_bsids == ["b-1"]
+        assert any("第一轮问题" in text for _, bsid, text in all_prompts if bsid == "b-2")
+
+        # 3. 仅顺序变化（[s2, s1]）→ 视为等价，不触发重建
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s2, s1])
+        assert spawn_count == 1
+        assert len(all_new_sessions) == 2
+
+        # 4. 同名 MCP URL 变更 → 同进程重建，不重启进程
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1, s2_v2])
+        assert spawn_count == 1
+        assert len(all_new_sessions) == 3
+        assert all_new_sessions[-1][1]["mcp_servers"][1].url == "http://127.0.0.1:8084/mcp/dbx-v2"
+        assert closed_bsids == ["b-1", "b-2"]
+
+        # 5. 删除 dbx → 重启后端进程清除目录级残留，并在新进程以 [s1] 重建 + handoff
+        await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1])
+        assert spawn_count == 2
+        assert len(all_new_sessions) == 4
+        assert all_new_sessions[-1][0] == 2
+        assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files"]
+        assert any("第一轮问题" in text for gen, _, text in all_prompts if gen == 2)
+
+        # 6. resume_session 新增 MCP 同样触发重建
+        await agent.resume_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1, s2])
+        assert spawn_count == 2
+        assert len(all_new_sessions) == 5
+        assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files", "dbx"]
+
+        # 7. 当同进程内有另一会话 busy 时，删除 MCP 仅重建本会话、不重启共享后端进程
+        other = await agent.new_session(cwd=str(tmp_path), mcp_servers=[s1])
+        agent._sessions[other.session_id].busy = True
+        try:
+            await agent.load_session(cwd=str(tmp_path), session_id=vsid, mcp_servers=[s1])
+            assert spawn_count == 2
+            assert len(all_new_sessions) == 7  # other 的 new_session + vsid 重建
+            assert [m.name for m in all_new_sessions[-1][1]["mcp_servers"]] == ["octop-files"]
+        finally:
+            agent._sessions[other.session_id].busy = False
+
+        await agent.shutdown()
+
+    asyncio.run(run())

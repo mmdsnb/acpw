@@ -377,13 +377,36 @@ class ProxyAgent:
         sess = self._get_session(session_id, cwd=resolved_cwd)
         sess.canonical_vsid = canonical
         sess.turn = max(sess.turn, self._store.last_turn(canonical))
+        old_mcp_map = _mcp_server_map(sess.mcp_servers)
+        old_dirs = sess.additional_directories
+        old_sp = sess.system_prompt
+        mcp_changed = False
+        mcp_removed = False
+        dirs_changed = False
+        sp_changed = False
         if additional_directories is not None:
+            dirs_changed = (additional_directories or []) != (old_dirs or [])
             sess.additional_directories = additional_directories
         if mcp_servers is not None:
+            new_mcp_map = _mcp_server_map(mcp_servers)
+            mcp_changed = new_mcp_map != old_mcp_map
+            mcp_removed = bool(set(old_mcp_map) - set(new_mcp_map))
             sess.mcp_servers = mcp_servers
         if system_prompt is not None:
+            sp_changed = bool(system_prompt) and _canonicalize_value(system_prompt) != _canonicalize_value(old_sp)
             sess.system_prompt = system_prompt
         await self._align_backend_for_restore(session_id)
+        if sess.bsid is not None and not sess.busy and (mcp_changed or dirs_changed or sp_changed):
+            sess.needs_rebuild = True
+            if mcp_removed:
+                async with self._backend_lock:
+                    if (
+                        self._backend is not None
+                        and self._backend.alive
+                        and not any(s.busy for s in self._sessions.values())
+                    ):
+                        log(f"restarting backend {self._name} for {session_id}: MCP servers removed")
+                        await self._spawn_backend_locked()
         await self._ensure_session(session_id)
         self._touch(session_id)
         await self._probe_missing(sess.cwd)
@@ -2008,8 +2031,12 @@ class ProxyAgent:
             backend = self._require_backend()
             if sess.bsid is not None and not sess.needs_rebuild:
                 return
+            old_bsid = sess.bsid
             created = await self._new_session(backend, self._name, sess)
             self._bind(sess, created.session_id)
+            if old_bsid is not None and old_bsid != created.session_id:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(backend.client.close_session(old_bsid), timeout=5)
             sess.native_modes = created.modes
             sess.native_config_options = list(created.config_options) if created.config_options is not None else None
             sess.needs_rebuild = False
@@ -2694,6 +2721,28 @@ def _format_interrupt_notice(reason: str) -> str:
         return f"\n\n后端请求超时（{detail}），本轮已取消。文件改动已保留，重新发送即可。"
     suffix = f"（{detail}，可能是进程退出、断连或额度耗尽）" if detail else "（可能是额度耗尽或进程退出）"
     return f"\n\n后端已中断{suffix}，本轮已取消。文件改动已保留，重新发送即可。"
+
+
+def _canonicalize_value(val: Any) -> Any:
+    if hasattr(val, "model_dump"):
+        return val.model_dump(mode="json", exclude_none=True)
+    if isinstance(val, dict):
+        return {str(k): _canonicalize_value(v) for k, v in val.items() if v is not None}
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_value(item) for item in val]
+    return val
+
+
+def _mcp_server_map(servers: Any) -> dict[str, Any]:
+    if not servers or not isinstance(servers, (list, tuple)):
+        return {}
+    result: dict[str, Any] = {}
+    for idx, item in enumerate(servers):
+        dumped = _canonicalize_value(item)
+        name = dumped.get("name") if isinstance(dumped, dict) else None
+        key = str(name) if name else f"#{idx}"
+        result[key] = dumped
+    return result
 
 
 def _format_session_usage(sess: _Session) -> list[str]:
