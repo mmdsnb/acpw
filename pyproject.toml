@@ -1,7 +1,8 @@
 [project]
 name = "acpw"
-version = "0.0.18"
-description = "ACP session-keeping proxy: one session for the client, swappable ACP backends with context rebuild"
+version = "0.0.19"
+description = "ACP session-keeping proxy: one session for the client, swappable ACP backends with context rebuild (archived, unmaintained)"
+classifiers = ["Development Status :: 7 - Inactive"]
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
