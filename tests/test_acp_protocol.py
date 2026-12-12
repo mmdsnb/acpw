@@ -39,13 +39,16 @@ from acp.schema import (
     PermissionOption,
     PromptResponse,
     RequestPermissionResponse,
+    SessionCapabilities,
     SessionConfigOptionSelect,
     SessionConfigSelectOption,
     SessionInfoUpdate,
     SessionMode,
     SessionModeState,
+    SessionSystemPromptCapabilities,
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
+    SystemPrompt,
     TextContentBlock,
     ToolCallStart,
     UserMessageChunk,
@@ -569,7 +572,7 @@ def test_yolo_reconcile_on_backend_switch_and_mode_option_symmetry(
         assert sess.yolo is False
         assert claude_bc.mode_calls[-1] == ("b-1", "bypassPermissions")
         assert any(
-            isinstance(u, CurrentModeUpdate) and u.current_mode_id == "bypassPermissions" for _, u in client.updates
+            isinstance(u, CurrentModeUpdate) and u.current_mode_id == YOLO_MODE_ID for _, u in client.updates
         )
 
         # 在 claude 切回 default（经 set_config_option）：同步推 CurrentModeUpdate，权限走人工审批
@@ -786,5 +789,146 @@ def test_load_session_restores_session_backend_independent_of_global_last_backen
             await conn.initialize(PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="e2e", version="0"))
             loaded_explicit = await conn.load_session(cwd=str(tmp_path), session_id=s_stay)
             assert model_value(loaded_explicit) == "beta/b1"
+
+    asyncio.run(run())
+
+
+def test_unknown_session_load_and_resume_return_resource_not_found(tmp_path: Path) -> None:
+    """客户端引用不存在的会话时必须回 -32002，而不是静默新建一个空会话。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("a", ["echo"])], store)
+    agent.on_connect(_StubClient())
+
+    async def run() -> None:
+        with pytest.raises(RequestError) as load_exc:
+            await agent.load_session(cwd=str(tmp_path), session_id="acpw-999")
+        assert load_exc.value.code == -32002
+        with pytest.raises(RequestError) as resume_exc:
+            await agent.resume_session(session_id="acpw-999", cwd=str(tmp_path))
+        assert resume_exc.value.code == -32002
+        assert "acpw-999" in str(resume_exc.value)
+        assert not store.list_sessions()[0]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_append_system_prompt_from_cli_precedes_client_system_prompt(tmp_path: Path) -> None:
+    """Orca 的 --append-system-prompt-file 内容排在客户端（如 Octop）system_prompt 之前。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent(
+        [Backend("a", ["echo"])],
+        store,
+        append_system_prompt="ORCA-RULES",
+    )
+    agent.on_connect(_StubClient())
+    backend_client = _StubBackendClient()
+    init_response = InitializeResponse(
+        protocol_version=PROTOCOL_VERSION,
+        agent_capabilities=AgentCapabilities(
+            session_capabilities=SessionCapabilities(system_prompt=SessionSystemPromptCapabilities()),
+        ),
+    )
+    agent._backend = _StubBackendProc(backend_client, init_response)  # type: ignore[assignment]
+
+    async def run() -> None:
+        await agent.new_session(
+            cwd=str(tmp_path),
+            system_prompt=SystemPrompt(mode="append", content=[TextContentBlock(text="OCTOP-RULES")]),
+        )
+        passed = backend_client.new_calls[0]["system_prompt"]
+        texts = [block.text for block in passed.content]
+        assert texts == ["ORCA-RULES", "OCTOP-RULES"]
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_initialize_replies_optimistically_when_backend_is_slow(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """后端拉起超过预算时 initialize 也要先回能力，不能把客户端握手卡死。"""
+    monkeypatch.setenv("ACPW_INIT_BACKEND_BUDGET", "0.05")
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("slow", ["echo"])], store)
+    agent.on_connect(_StubClient())
+
+    async def hang() -> InitializeResponse:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(agent, "_spawn_backend_bounded", hang)
+
+    async def run() -> None:
+        started = time.monotonic()
+        resp = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        assert time.monotonic() - started < 1.0
+        assert resp.protocol_version == PROTOCOL_VERSION
+        assert resp.agent_info is not None and resp.agent_info.name == "acpw"
+        assert resp.agent_capabilities is not None and resp.agent_capabilities.load_session is True
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_backend_spawn_failure_returns_readable_acp_error(tmp_path: Path) -> None:
+    """后端起不来时，客户端在 session/new 收到带 code 与命令的可读错误，而不是 Internal error。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("broken", [str(tmp_path / "no-such-backend")])], store)
+    agent.on_connect(_StubClient())
+
+    async def run() -> None:
+        init = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        assert init.agent_info is not None and init.agent_info.name == "acpw"
+        with pytest.raises(RequestError) as exc:
+            await agent.new_session(cwd=str(tmp_path))
+        assert exc.value.code == -32001
+        assert "broken" in str(exc.value)
+        assert "启动失败" in str(exc.value)
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_mode_config_option_exposes_stable_yolo_alias_and_translates_to_native(tmp_path: Path) -> None:
+    """对外只暴露 default/yolo；写回时按后端原生 yolo id（如 bypassPermissions）转换。"""
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("claude", ["echo"])], store)
+    agent.on_connect(_StubClient())
+    modes = SessionModeState(
+        current_mode_id="default",
+        available_modes=[
+            SessionMode(id="default", name="Default"),
+            SessionMode(id="bypassPermissions", name="Bypass Permissions"),
+        ],
+    )
+    mode_option = SessionConfigOptionSelect(
+        id="mode",
+        name="Mode",
+        category="mode",
+        type="select",
+        current_value="default",
+        options=[
+            SessionConfigSelectOption(value="default", name="Default"),
+            SessionConfigSelectOption(value="bypassPermissions", name="Bypass Permissions"),
+        ],
+    )
+    backend_client = _StubBackendClient(modes=modes, config_options=[mode_option])
+    agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
+
+    async def run() -> None:
+        created = await agent.new_session(cwd=str(tmp_path))
+        opt = next(o for o in created.config_options or [] if getattr(o, "category", None) == "mode")
+        assert [o.value for o in opt.options] == ["default", YOLO_MODE_ID]
+        assert opt.current_value == "default"
+
+        await agent.set_config_option("mode", created.session_id, YOLO_MODE_ID)
+        assert backend_client.config_calls[-1][2] == "bypassPermissions"
+
+        updated = await agent.set_config_option("mode", created.session_id, "default")
+        opt = next(o for o in updated.config_options if getattr(o, "category", None) == "mode")
+        assert backend_client.config_calls[-1][2] == "default"
+        assert opt.current_value == "default"
+        await agent.shutdown()
 
     asyncio.run(run())

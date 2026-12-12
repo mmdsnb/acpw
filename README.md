@@ -15,7 +15,6 @@
 
 - **换模型 = 换 Agent**：聚合多个 ACP 后端（OpenCode、Qoder、Antigravity 等），选另一个后端的模型即热切换并自动交接上下文。
 - **断线 / 超额不断聊**：后端崩溃或额度耗尽时保留会话与历史，切换后端接着聊。
-- **远程 Agent 直连本机（`-r`，实验性）**：SSH 远程后端通过反隧道桥接本机文件系统与终端，适用于无法在本机运行的远端 Agent。
 - **统一 YOLO 与斜杠命令**：为任意后端提供代理级 YOLO 免审批模式，以及通用的 `/acpw:*` 会话管理命令。
 
 [English](README.en.md)
@@ -40,11 +39,7 @@ acpw backend add qoder -c "qoder --acp"
 acpw backend add agy -c "agy acp" -x http://127.0.0.1:7890 -u "agy usage"
                                                                 # 单独配代理（支持简写 `-x 7890`）及可选用量查询命令 `-u`（走 sh -c）
 acpw backend add opencode -c "opencode acp" -e KEY=VAL          # 单独注入环境变量（可多次传入 `-e`）
-acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
-                                                                # [实验性] 远程后端：桥接本机文件与终端
 ```
-
-> `-r` 为**实验性特性**，仅建议在 Agent 无法在本机运行时使用（如只需网络代理，优先在本机运行 Agent 并配 `-x` 代理）。远程命令需用引号包成单个参数（如 `"bash -lc 'agy acp'"`）；`-p`、`-l` 等 SSH 选项写在 `host` 之前会自动复用。`-r` 下客户端注入的 `stdio` MCP 与 Agent 原生工具仍运行在远端。
 
 ### 2. 自检（可选）
 
@@ -62,6 +57,34 @@ acpw check opencode                                  # 检查单个已配置后�
 ```json
 { "command": "acpw", "args": ["acp"] }
 ```
+
+### 4. 在 Orca 中作为一等 Agent 接入
+
+Orca 通过 launch spec 声明 ACP agent。为 acpw 增加一份 spec（其余字段照 Orca 现有 agent 配置）即可：
+
+```ts
+import {
+  deliverAppendSystemPromptFileInstructions,
+} from '../acp/launch/acp-instructions'
+
+const ACPW_LAUNCH_SPEC: AcpLaunchSpec = {
+  agent: 'acpw',
+  command: 'acpw',
+  args: () => ['acp'],
+  instructions: deliverAppendSystemPromptFileInstructions,
+  // 权限两档映射到 acpw 统一暴露的 default / yolo，与后端原生模式名解耦
+  permissionModeConfig: { values: { ask: 'default', 'full-access': 'yolo' } },
+  modelDiscovery: { kind: 'session', listingNamesConfiguredModel: false },
+  // …
+}
+```
+
+对接要点：
+
+- Orca 每次启动通过 `--append-system-prompt-file <path>` 下发指令，acpw 会把它排在客户端（如 Octop）`system_prompt` 之前，顺序固定。
+- 未识别的启动参数只告警并忽略，不会导致进程起不来。
+- 后端尚未就绪或拉起失败时，`initialize` 仍按预算返回能力；错误在 `session/new` 或首轮 `prompt` 以可读 ACP error（`code` + `message`）返回。
+- 引用不存在的会话（`session/load` / `session/resume`）返回 `-32002`，不会静默新建。
 
 ## 斜杠命令
 
@@ -86,8 +109,9 @@ acpw sessions -a             # 查看会话并附带工作目录（cwd）
 acpw sessions acpw-24        # 查看单个会话详情及 ID 绑定树（支持本体或别名 ID）
 acpw export                  # 导出当前会话（在会话内自动锁死当前会话，普通终端取当前目录最新会话；自动标注 cancelled 轮次）
 acpw export --user-only      # 仅导出用户原话（带 #n 编号、时间戳与异常中断标记，适合复盘或供 Skill 读取）
-acpw export --assistant-chars 400  # 保留完整用户原话并将助手回复截断为 400 字，兼顾上下文与体积
-acpw export --all -o all.md  # 导出当前目录全部会话到文件（另支持 --days N / --json / 指定会话 ID）
+acpw export --all --since today --until tomorrow --user-only --json  # 导出今天所有项目的用户原话（本地时区，[since, until)）
+acpw export --all --cwd /repo --since 2026-12-01 --until 2026-12-08  # 指定项目与绝对日期区间
+acpw export --days 7 --assistant-chars 300  # 滚动 7 天并保留助手上下文（--days 与 --since/--until 互斥）
 acpw backend list            # 查看已注册后端
 acpw backend remove qoder    # 删除后端
 acpw http --port 8000        # 以 Streamable HTTP 提供服务（端点 /acp）
@@ -125,7 +149,7 @@ flowchart LR
 | `ACPW_HANDOFF_MAX_CHARS` | 交接历史最大字符数 | `120000` |
 | `ACPW_HANDOFF_MAX_BYTES` | 搭便车交接单轮最大 UTF-8 字节数（含当前提问） | `160000` |
 | `ACPW_LOAD_MAX_TURNS` | `session/load` 向前端回放的最近轮数（`0` 为全量） | `10` |
-| `ACPW_BRIDGE_RPC_TIMEOUT` | 远程桥接工具调用超时（秒） | `25` |
+| `ACPW_INIT_BACKEND_BUDGET` | `initialize` 等待后端就绪的预算（秒），超时先回能力再后台继续拉起 | `5` |
 | `ACPW_USAGE_TIMEOUT` | `acpw usage` / `/acpw:usage` 查询命令超时（秒） | `20` |
 
 后端所需 API Key 等凭据走各自环境变量，ACPW 原样透传。单个 `acpw` 进程同一时刻运行一个活跃后端，切换由用户主动发起。

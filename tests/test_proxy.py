@@ -172,11 +172,22 @@ def test_model_options_aggregate_across_backends(tmp_path: Path) -> None:
 
     async def body(conn: Any, client: ProbeClient):
         session = await conn.new_session(cwd=str(tmp_path))
-        return session.session_id, list(session.config_options or [])
+        # 其它后端的模型目录在后台探测，完成后通过 config_option_update 推送完整菜单
+        for _ in range(400):
+            menus = [
+                m
+                for u in client.updates
+                if getattr(u, "session_update", None) == "config_option_update"
+                for m in [next((o for o in u.config_options if getattr(o, "category", None) == "model"), None)]
+                if m is not None
+            ]
+            if menus and any(o.value == "b/b2" for o in menus[-1].options):
+                return session.session_id, menus[-1]
+            await asyncio.sleep(0.05)
+        raise AssertionError("background model probe never published the aggregated menu")
 
-    sid, options = through_proxy_multi(model_backends(), tmp_path, body)
+    sid, model = through_proxy_multi(model_backends(), tmp_path, body)
 
-    model = next(o for o in options if getattr(o, "category", None) == "model")
     assert [o.value for o in model.options] == ["a/a1", "a/a2", "b/b1", "b/b2"]
     assert model.options[-1].name == "b / B2"
     assert model.current_value == "a/a1"
@@ -398,3 +409,37 @@ def test_handoff_uses_summary_plus_tail(tmp_path: Path) -> None:
     assert "用户: die" in handoff[0]
     assert "用户: compact" not in handoff[0]
     assert handoff[0].strip().endswith("three")
+
+
+def test_acp_ignores_unknown_launch_args_and_accepts_append_prompt_file_end_to_end(tmp_path: Path) -> None:
+    """模拟 Orca 启动 acpw：额外的未知参数只告警，--append-system-prompt-file 不影响主链路。"""
+    cfg = tmp_path / "config.toml"
+    save_backends(cfg, [Backend("test", [sys.executable, str(FIXTURES / "echo_agent.py")])])
+    prompt_file = tmp_path / "orca-instructions.md"
+    prompt_file.write_text("ORCA RULES", encoding="utf-8")
+    client = ProbeClient()
+
+    async def run() -> None:
+        env = {"ACPW_HOME": str(tmp_path / "data"), "ACPW_CONFIG": str(cfg)}
+        async with spawn_agent_process(
+            lambda _c: client,
+            sys.executable,
+            "-m",
+            "acpw",
+            "acp",
+            "--future-client-flag",
+            "1",
+            "--append-system-prompt-file",
+            str(prompt_file),
+            env=env,
+            transport_kwargs={"stderr": None},
+        ) as (conn, _proc):
+            init = await conn.initialize(
+                PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="orca", version="0")
+            )
+            assert init.agent_info is not None and init.agent_info.name == "acpw"
+            session = await conn.new_session(cwd=str(tmp_path))
+            reply = await conn.prompt(session.session_id, [TextContentBlock(text="hello")])
+            assert reply.stop_reason == "end_turn"
+
+    asyncio.run(run())

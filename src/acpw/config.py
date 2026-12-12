@@ -15,17 +15,9 @@ _LOCAL_NO_PROXY = ("127.0.0.1", "localhost", "::1")
 
 
 @dataclass
-class BridgeConfig:
-    name: str
-    host: str
-    options: list[str] = field(default_factory=list)  # ssh 主机级选项，如 -p/-l/-i/-J，隧道复用
-
-
-@dataclass
 class Backend:
     name: str
     cmd: list[str]
-    bridge: BridgeConfig | None = None
     proxy: str | None = None
     env: dict[str, str] = field(default_factory=dict)
     usage_cmd: str | None = None
@@ -116,11 +108,6 @@ def load_backends(path: Path) -> list[Backend]:
     data = tomllib.loads(path.read_text())
     backends = []
     for b in data.get("backend", []):
-        raw = b.get("bridge")
-        bridge = None
-        if isinstance(raw, dict) and raw.get("name") and raw.get("host"):
-            options = [str(o) for o in raw.get("options", [])]
-            bridge = BridgeConfig(name=str(raw["name"]), host=str(raw["host"]), options=options)
         raw_proxy = b.get("proxy")
         proxy = str(raw_proxy).strip() if raw_proxy is not None and str(raw_proxy).strip() else None
         raw_env = b.get("env")
@@ -133,9 +120,7 @@ def load_backends(path: Path) -> list[Backend]:
             usage_cmd = shlex.join(parts) if parts else None
         else:
             usage_cmd = None
-        backends.append(
-            Backend(name=b["name"], cmd=list(b["cmd"]), bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
-        )
+        backends.append(Backend(name=b["name"], cmd=list(b["cmd"]), proxy=proxy, env=env, usage_cmd=usage_cmd))
     return backends
 
 
@@ -152,11 +137,6 @@ def save_backends(path: Path, backends: list[Backend]) -> None:
             lines.append("env = { " + ", ".join(env_parts) + " }")
         if b.usage_cmd:
             lines.append(f"usage_cmd = {json.dumps(b.usage_cmd)}")
-        if b.bridge is not None:
-            parts = [f"name = {json.dumps(b.bridge.name)}", f"host = {json.dumps(b.bridge.host)}"]
-            if b.bridge.options:
-                parts.append("options = [" + ", ".join(json.dumps(o) for o in b.bridge.options) + "]")
-            lines.append("bridge = { " + ", ".join(parts) + " }")
         lines.append("")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines))

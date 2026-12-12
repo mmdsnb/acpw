@@ -550,9 +550,9 @@ class Store:
         candidates.sort(key=lambda item: (item[0], item[2], item[1]), reverse=True)
         return candidates[0][3]
 
-    def list_sessions_for_cwd(self, cwd: str, *, include_empty: bool = False) -> list[str]:
-        """返回指定工作目录下的规范会话 ID 列表（按最近活跃倒序）。"""
-        norm_cwd = os.path.normpath(cwd)
+    def list_sessions_for_cwd(self, cwd: str | None, *, include_empty: bool = False) -> list[str]:
+        """返回规范会话 ID 列表（按最近活跃倒序）；cwd 为 None 时扫描所有工作目录。"""
+        norm_cwd = os.path.normpath(cwd) if cwd is not None else None
         rows = self._db.execute(
             "SELECT s.vsid, s.cwd, COALESCE(a.ts, s.created_at) AS updated_at, s.created_at,"
             " EXISTS (SELECT 1 FROM messages m WHERE m.vsid = s.vsid AND m.role IN ('user', 'assistant')) AS has_msg"
@@ -561,7 +561,7 @@ class Store:
         ).fetchall()
         result: list[str] = []
         for vsid, row_cwd, _updated, _created, has_msg in rows:
-            if os.path.normpath(str(row_cwd)) != norm_cwd:
+            if norm_cwd is not None and os.path.normpath(str(row_cwd)) != norm_cwd:
                 continue
             if not include_empty and not has_msg:
                 continue
@@ -574,8 +574,9 @@ class Store:
         *,
         user_only: bool = False,
         since_ts: float | None = None,
+        until_ts: float | None = None,
     ) -> ExportSession | None:
-        """读取单个规范会话的元信息与全量消息（不裁剪）。"""
+        """读取单个规范会话的元信息与消息（不裁剪）；时间区间为 [since_ts, until_ts)。"""
         canonical = self.resolve_vsid(vsid)
         row = self._db.execute(
             "SELECT s.vsid, s.cwd, s.title, a.backend, s.created_at, COALESCE(a.ts, s.created_at)"
@@ -595,6 +596,9 @@ class Store:
         if since_ts is not None:
             clauses.append("m.ts >= ?")
             params.append(since_ts)
+        if until_ts is not None:
+            clauses.append("m.ts < ?")
+            params.append(until_ts)
 
         msg_rows = self._db.execute(
             f"SELECT m.id, m.turn, m.role, m.text, m.ts, t.stop_reason"

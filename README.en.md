@@ -15,7 +15,6 @@ An [Agent Client Protocol (ACP)](https://agentclientprotocol.com) session-keepin
 
 - **Pick a model = switch the agent**: Merge multiple ACP backends (OpenCode, Qoder, Antigravity, etc.) into one picker; choosing another backend hot-swaps and hands off context automatically.
 - **Keep going across crashes & quota limits**: If a backend exits or hits rate limits, switch to another backend and continue the same session.
-- **Remote agents on local files (`-r`, experimental)**: Add `-r` for SSH backends to bridge your local filesystem and shell over an SSH reverse tunnel when an agent cannot run locally.
 - **Built-in YOLO & slash commands**: Proxy-level YOLO auto-approve for any backend, plus `/acpw:*` commands usable in any client.
 
 [中文](README.md)
@@ -40,11 +39,7 @@ acpw backend add qoder -c "qoder --acp"
 acpw backend add agy -c "agy acp" -x http://127.0.0.1:7890 -u "agy usage"
                                                                 # set proxy (`-x 7890` works too) and optional quota command (`-u`, runs via sh -c)
 acpw backend add opencode -c "opencode acp" -e KEY=VAL          # inject extra env vars (repeatable `-e`)
-acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
-                                                                # [Experimental] remote backend: bridges local fs/shell
 ```
-
-> `-r` is **experimental** and intended only when an agent cannot run locally (if you only need network proxying, run the agent locally with `-x` instead). Pass the remote command as a single quoted argument (e.g. `"bash -lc 'agy acp'"`). SSH options like `-p` and `-l` before `host` are reused automatically. Under `-r`, client-injected `stdio` MCP servers and the agent's built-in tools still run on the remote host.
 
 ### 2. Check (optional)
 
@@ -62,6 +57,34 @@ Configure ACPW in any ACP client (Zed, Toad, Octop, etc.):
 ```json
 { "command": "acpw", "args": ["acp"] }
 ```
+
+### 4. Use ACPW as a first-class agent in Orca
+
+Orca declares ACP agents through a launch spec. Add one for acpw (keep the other fields consistent with Orca's existing agents):
+
+```ts
+import {
+  deliverAppendSystemPromptFileInstructions,
+} from '../acp/launch/acp-instructions'
+
+const ACPW_LAUNCH_SPEC: AcpLaunchSpec = {
+  agent: 'acpw',
+  command: 'acpw',
+  args: () => ['acp'],
+  instructions: deliverAppendSystemPromptFileInstructions,
+  // Map Orca's two permission modes to acpw's stable default / yolo, decoupled from native backend names
+  permissionModeConfig: { values: { ask: 'default', 'full-access': 'yolo' } },
+  modelDiscovery: { kind: 'session', listingNamesConfiguredModel: false },
+  // …
+}
+```
+
+Integration notes:
+
+- Orca passes instructions on every launch via `--append-system-prompt-file <path>`; acpw places them before the client (e.g. Octop) `system_prompt`, in a fixed order.
+- Unrecognized launch arguments are logged and ignored instead of aborting startup.
+- When the backend is not ready or fails to launch, `initialize` still returns capabilities within its budget; the error surfaces on `session/new` or the first `prompt` as a readable ACP error (`code` + `message`).
+- Referencing an unknown session (`session/load` / `session/resume`) returns `-32002` instead of silently creating one.
 
 ## Slash Commands
 
@@ -86,8 +109,9 @@ acpw sessions -a             # Also show each session's working directory (cwd)
 acpw sessions acpw-24        # Inspect one session and its linked ID tree (canonical or alias)
 acpw export                  # Export current session (auto-detected inside acpw, or latest in cwd; marks cancelled turns)
 acpw export --user-only      # Export only user prompts (#n, timestamp & cancel tags, ideal for reflection/skills)
-acpw export --assistant-chars 400  # Keep full user prompts and truncate assistant replies to 400 chars
-acpw export --all -o all.md  # Export all sessions in cwd to a file (also supports --days N / --json / ID)
+acpw export --all --since today --until tomorrow --user-only --json  # Today's prompts across all projects (local time, [since, until))
+acpw export --all --cwd /repo --since 2026-12-01 --until 2026-12-08  # Narrow to one project and an absolute date range
+acpw export --days 7 --assistant-chars 300  # Rolling 7 days with assistant context (--days excludes --since/--until)
 acpw backend list            # List configured backends
 acpw backend remove qoder    # Remove a backend
 acpw http --port 8000        # Serve over Streamable HTTP (endpoint: /acp)
@@ -125,7 +149,7 @@ flowchart LR
 | `ACPW_HANDOFF_MAX_CHARS` | Max characters of history injected on handoff | `120000` |
 | `ACPW_HANDOFF_MAX_BYTES` | Max UTF-8 bytes for piggyback handoff + current prompt | `160000` |
 | `ACPW_LOAD_MAX_TURNS` | Recent turns replayed to client on `session/load` (`0` for all) | `10` |
-| `ACPW_BRIDGE_RPC_TIMEOUT` | Timeout (seconds) for bridged local tool calls | `25` |
+| `ACPW_INIT_BACKEND_BUDGET` | Seconds `initialize` waits for the backend before replying optimistically | `5` |
 | `ACPW_USAGE_TIMEOUT` | Timeout (seconds) for `acpw usage` / `/acpw:usage` commands | `20` |
 
 Backend API keys and environment variables are passed through untouched. One `acpw` process runs one active backend at a time; switching is user-initiated.

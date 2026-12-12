@@ -43,7 +43,7 @@ from acp.schema import (
 )
 
 from acpw.cli import _http_agent_factory
-from acpw.config import Backend, BridgeConfig
+from acpw.config import Backend
 from acpw.proxy.agent import HANDOFF_FOOTER, HANDOFF_HEADER, YOLO_MODE_ID, ProxyAgent
 from acpw.store import Store
 
@@ -412,19 +412,12 @@ def test_initialize_advertises_system_prompt_capability(tmp_path: Path) -> None:
 
 
 
-def test_system_prompt_routed_to_antigravity_meta_and_merges_bridge_hint(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """后端声明 _meta.antigravity.systemPrompt.append 时，翻译为私有 _meta 并自动合并 bridge 环境说明。"""
+def test_system_prompt_routed_to_antigravity_meta(tmp_path: Path) -> None:
+    """后端声明 _meta.antigravity.systemPrompt.append 时，翻译为私有 _meta 并合并 system_prompt。"""
     store = Store(tmp_path / "acpw.db")
-    backend_cfg = Backend("agy", ["ssh", "cai", "agy acp"], bridge=BridgeConfig(name="front", host="cai"))
+    backend_cfg = Backend("agy", ["ssh", "cai", "agy acp"])
     agent = ProxyAgent([backend_cfg], store)
     agent.on_connect(_StubClient())
-
-    async def fake_mcp_server(_backend: Backend, _vsid: str | None = None) -> HttpMcpServer:
-        return HttpMcpServer(name="front", url="http://127.0.0.1:9999/mcp/tok", headers=[])
-
-    monkeypatch.setattr(agent._bridges, "mcp_server", fake_mcp_server)
 
     async def run() -> None:
         backend_client = _StubBackendClient()
@@ -442,28 +435,19 @@ def test_system_prompt_routed_to_antigravity_meta_and_merges_bridge_hint(
 
         call = backend_client.new_session_calls[0]
         assert "system_prompt" not in call
-        appended = call["antigravity"]["systemPrompt"]["append"]
-        assert "ALWAYS BE BRIEF" in appended
-        assert "`front`" in appended
+        assert call["antigravity"]["systemPrompt"]["append"] == "ALWAYS BE BRIEF"
         await agent.shutdown()
 
     asyncio.run(run())
 
 
 
-def test_system_prompt_standard_backend_receives_merged_system_prompt(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """后端声明标准 session_capabilities.system_prompt 时，以标准 SystemPrompt 透传并追加 bridge 提示。"""
+def test_system_prompt_standard_backend_receives_system_prompt(tmp_path: Path) -> None:
+    """后端声明标准 session_capabilities.system_prompt 时，以标准 SystemPrompt 透传。"""
     store = Store(tmp_path / "acpw.db")
-    backend_cfg = Backend("std", ["ssh", "box", "std acp"], bridge=BridgeConfig(name="front", host="box"))
+    backend_cfg = Backend("std", ["ssh", "box", "std acp"])
     agent = ProxyAgent([backend_cfg], store)
     agent.on_connect(_StubClient())
-
-    async def fake_mcp_server(_backend: Backend, _vsid: str | None = None) -> HttpMcpServer:
-        return HttpMcpServer(name="front", url="http://127.0.0.1:9999/mcp/tok", headers=[])
-
-    monkeypatch.setattr(agent._bridges, "mcp_server", fake_mcp_server)
 
     async def run() -> None:
         backend_client = _StubBackendClient()
@@ -485,8 +469,7 @@ def test_system_prompt_standard_backend_receives_merged_system_prompt(
         assert isinstance(sp, SystemPrompt)
         assert sp.mode == "append"
         texts = [getattr(b, "text", "") for b in sp.content]
-        assert texts[0] == "USE CHINESE"
-        assert "`front`" in texts[1]
+        assert texts == ["USE CHINESE"]
         await agent.shutdown()
 
     asyncio.run(run())
@@ -668,7 +651,7 @@ def test_acpw_model_command_switches_backend_by_name_end_to_end(tmp_path: Path) 
             assert resp.stop_reason == "end_turn"
             assert agent._name == "beta"
             reply = "".join(u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk))
-            assert "已切换到 beta/" in reply
+            assert "已切换到 beta" in reply
             assert "已切换后端并交接上下文" in reply
             assert any(isinstance(u, ConfigOptionUpdate) for _, u in client.updates)
 
@@ -730,14 +713,14 @@ def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
         assert "当前模式: `plan`" in msg
         assert "\n- `1` `default`\n- `2` `plan` **(当前)**" in msg
-        assert "`bypassPermissions` (YOLO)" in msg
+        assert "`3` `yolo`" in msg
 
         client.updates.clear()
         await agent.prompt(vsid, [TextContentBlock(text="/acpw:mode yolo")])
         assert agent._get_session(vsid).yolo is True
         assert backend_client.mode_calls[-1] == ("b-1", "default")
         msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
-        assert "已切换模式为 bypassPermissions (YOLO)" in msg
+        assert "已切换模式为 yolo" in msg
         assert "ACPW 代理自动放通" in msg
 
         # 4. /acpw:status 展示完整会话信息（含标题、后端、模型、YOLO 模式、目录）
@@ -747,7 +730,8 @@ def test_acpw_rename_mode_and_status_commands(tmp_path: Path) -> None:
         assert f"- **会话**: `{vsid}` (排查超时问题)" in msg
         assert "- **后端**: `agy`" in msg
         assert "- **模型**: `agy/gemini-2.5-pro`" in msg
-        assert "- **模式**: `bypassPermissions` (YOLO) [ACPW 代理放通]" in msg
+        assert "- **模式**: `yolo`" in msg
+        assert "ACPW 代理放通" in msg
         assert f"- **目录**: `{tmp_path}`" in msg
 
         # 5. /acpw:mode 1 切回 default，关闭代理 YOLO
@@ -885,7 +869,7 @@ def test_proxy_yolo_leaves_plan_mode_before_enabling(tmp_path: Path) -> None:
 
 
 def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
-    """后端原生已声明 bypassPermissions 时，不重复注入且直接透传 set_session_mode。"""
+    """后端原生 yolo（如 bypassPermissions）统一暴露为 `yolo`，写入时再回译成后端原生 id。"""
     store = Store(tmp_path / "acpw.db")
     client = _StubClient()
     agent = ProxyAgent([Backend("claude", ["echo"])], store)
@@ -904,11 +888,16 @@ def test_native_yolo_backend_not_duplicated(tmp_path: Path) -> None:
         agent._backend = _StubBackendProc(backend_client)  # type: ignore[assignment]
         created = await agent.new_session(cwd=str(tmp_path))
         assert created.modes is not None
-        assert [m.id for m in created.modes.available_modes] == ["default", "bypassPermissions"]
+        # 原生 bypassPermissions 在对外契约里统一叫 yolo，不再暴露后端私有名
+        assert [m.id for m in created.modes.available_modes] == ["default", YOLO_MODE_ID]
 
-        await agent.set_session_mode(created.session_id, "bypassPermissions")
+        await agent.set_session_mode(created.session_id, YOLO_MODE_ID)
         assert backend_client.mode_calls == [("b-1", "bypassPermissions")]
         assert agent._get_session(created.session_id).yolo is False
+
+        # 老客户端仍可能发后端原生名，同样回译到原生 id
+        await agent.set_session_mode(created.session_id, "bypassPermissions")
+        assert backend_client.mode_calls == [("b-1", "bypassPermissions"), ("b-1", "bypassPermissions")]
         await agent.shutdown()
 
     asyncio.run(run())
@@ -930,7 +919,12 @@ def test_probe_missing_runs_when_monotonic_clock_is_small(tmp_path: Path, monkey
     monkeypatch.setattr(agent_mod.time, "monotonic", lambda: 12.0)
     monkeypatch.setattr(agent_mod, "probe_models", fake_probe)
 
-    asyncio.run(agent._probe_missing(str(tmp_path)))
+    async def run() -> None:
+        await agent._probe_missing(str(tmp_path))
+        if agent._probe_task is not None:
+            await agent._probe_task
+
+    asyncio.run(run())
     assert probed == ["b"]
     assert store.cached_models("b") is not None
 
@@ -1508,7 +1502,7 @@ def test_acpw_sync_alias_binding_auto_switch_and_unbind(tmp_path: Path, monkeypa
         assert all(sid == zed_vsid for sid, _ in client_zed.updates)
         assert any(isinstance(u, ConfigOptionUpdate) for _, u in client_zed.updates)
         assert any(
-            isinstance(u, CurrentModeUpdate) and u.current_mode_id == "bypassPermissions"
+            isinstance(u, CurrentModeUpdate) and u.current_mode_id == YOLO_MODE_ID
             for _, u in client_zed.updates
         )
         assert any(isinstance(u, SessionInfoUpdate) and u.title == "Toad 原会话" for _, u in client_zed.updates)
@@ -2554,5 +2548,34 @@ def test_reconnect_resumes_persisted_backend_session_and_falls_back_cleanly(
         assert ag5._store.backend_session(vsid, "a") is None
         assert ag5._store.backend_session(vsid, "b") is None
         await ag5.shutdown()
+
+    asyncio.run(run())
+
+
+def test_new_session_does_not_block_on_other_backend_probe(tmp_path: Path, monkeypatch: Any) -> None:
+    """冷启动探测其它后端模型目录是后台任务，session/new 必须立即返回。"""
+    import acpw.proxy.agent as agent_mod
+
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("a", ["echo"]), Backend("b", ["echo"])], store, backend_name="a")
+    agent.on_connect(_StubClient())
+    started = asyncio.Event()
+
+    async def slow_probe(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any]:
+        started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(agent_mod, "probe_models", slow_probe)
+
+    async def run() -> None:
+        agent._backend = _StubBackendProc(_StubBackendClient())  # type: ignore[assignment]
+        t0 = time.monotonic()
+        created = await agent.new_session(cwd=str(tmp_path))
+        elapsed = time.monotonic() - t0
+        assert created.session_id
+        assert elapsed < 1.0
+        await asyncio.wait_for(started.wait(), timeout=2)
+        await agent.shutdown()
 
     asyncio.run(run())

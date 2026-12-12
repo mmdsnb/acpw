@@ -4,9 +4,60 @@ import json
 import os
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from acpw.store import ExportSession, Store
+
+
+@dataclass(frozen=True)
+class ExportMeta:
+    """导出区间与生成信息，保证 `--json` 输出可被脚本稳定消费。"""
+
+    since: float | None = None
+    until: float | None = None
+    timezone: str = "local"
+    label: str | None = None
+    generated_at: float = 0.0
+    schema_version: int = 1
+
+
+def local_timezone_label() -> str:
+    """返回可读的本地时区：优先 TZ，其次 /etc/timezone、/etc/localtime 链接。"""
+    tz = (os.environ.get("TZ") or "").strip()
+    if tz:
+        return tz
+    try:
+        name = Path("/etc/timezone").read_text(encoding="utf-8").strip()
+        if name:
+            return name
+    except OSError:
+        pass
+    try:
+        target = os.readlink("/etc/localtime")
+        marker = "zoneinfo/"
+        if marker in target:
+            return target.split(marker, 1)[1]
+    except OSError:
+        pass
+    return time.strftime("%z") or "local"
+
+
+def format_range_label(since: float | None, until: float | None) -> str:
+    """把 [since, until) 渲染成适合人读的日期标签。"""
+    if since is None and until is None:
+        return "all messages"
+
+    def day(ts: float) -> str:
+        return time.strftime("%Y-%m-%d", time.localtime(ts))
+
+    if since is not None and until is not None:
+        end = until - 1 if until > since else until
+        return day(since) if day(since) == day(end) else f"{day(since)} ~ {day(end)}"
+    if since is not None:
+        return f"since {day(since)}"
+    assert until is not None
+    return f"until {day(until)}"
 
 
 def _ancestor_pids(start_pid: int | None = None, *, proc_root: Path = Path("/proc"), max_depth: int = 16) -> list[int]:
@@ -72,7 +123,11 @@ def _truncate_assistant(text: str, limit: int | None) -> tuple[str, bool]:
 
 
 def render_markdown(
-    sessions: Sequence[ExportSession], *, user_only: bool = False, assistant_chars: int | None = None
+    sessions: Sequence[ExportSession],
+    *,
+    user_only: bool = False,
+    assistant_chars: int | None = None,
+    meta: ExportMeta | None = None,
 ) -> str:
     """将一条或多条会话渲染为紧凑的 Markdown 文本。"""
     if not sessions:
@@ -80,6 +135,7 @@ def render_markdown(
 
     multi = len(sessions) > 1
     total_msgs = sum(len(s.messages) for s in sessions)
+    range_label = meta.label if meta is not None and meta.label else None
     lines: list[str] = []
 
     if multi:
@@ -89,6 +145,8 @@ def render_markdown(
         lines.append("")
         lines.append(f"- sessions: {len(sessions)}")
         lines.append(f"- {'prompts' if user_only else 'messages'}: {total_msgs}")
+        if range_label:
+            lines.append(f"- range: `{range_label}`")
     else:
         s = sessions[0]
         heading = f"{s.vsid} — {s.title}" if s.title else s.vsid
@@ -99,14 +157,16 @@ def render_markdown(
         if s.backend:
             lines.append(f"- backend: `{s.backend}`")
         lines.append(f"- {'prompts' if user_only else 'messages'}: {len(s.messages)}")
+        if range_label:
+            lines.append(f"- range: `{range_label}`")
 
     index = 0
     for s in sessions:
         if multi:
             lines.append("")
             sub = f"{s.vsid} — {s.title}" if s.title else s.vsid
-            meta = f" · `{s.backend}`" if s.backend else ""
-            lines.append(f"## {sub}{meta}")
+            backend_note = f" · `{s.backend}`" if s.backend else ""
+            lines.append(f"## {sub}{backend_note}")
         if not s.messages:
             lines.append("")
             lines.append("(无消息)")
@@ -143,7 +203,9 @@ def render_markdown(
     return "\n".join(lines).rstrip() + "\n"
 
 
-def render_json(sessions: Sequence[ExportSession], *, assistant_chars: int | None = None) -> str:
+def render_json(
+    sessions: Sequence[ExportSession], *, assistant_chars: int | None = None, meta: ExportMeta | None = None
+) -> str:
     """将会话历史渲染为结构化 JSON（保留精确时间戳与 turn stop_reason）。"""
     index = 0
     payload_sessions: list[dict[str, object]] = []
@@ -179,7 +241,19 @@ def render_json(sessions: Sequence[ExportSession], *, assistant_chars: int | Non
                 "messages": msgs,
             }
         )
-    return json.dumps({"sessions": payload_sessions}, ensure_ascii=False, indent=2) + "\n"
+    effective = meta if meta is not None else ExportMeta(generated_at=time.time(), label=format_range_label(None, None))
+    payload = {
+        "schema_version": effective.schema_version,
+        "generated_at": effective.generated_at,
+        "range": {
+            "since": effective.since,
+            "until": effective.until,
+            "timezone": effective.timezone,
+            "label": effective.label,
+        },
+        "sessions": payload_sessions,
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
 
 
 def format_export(
@@ -188,7 +262,8 @@ def format_export(
     user_only: bool = False,
     as_json: bool = False,
     assistant_chars: int | None = None,
+    meta: ExportMeta | None = None,
 ) -> str:
     if as_json:
-        return render_json(sessions, assistant_chars=assistant_chars)
-    return render_markdown(sessions, user_only=user_only, assistant_chars=assistant_chars)
+        return render_json(sessions, assistant_chars=assistant_chars, meta=meta)
+    return render_markdown(sessions, user_only=user_only, assistant_chars=assistant_chars, meta=meta)

@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 
 from acpw import cli
-from acpw.config import Backend, BridgeConfig, build_backend_env, load_backends, normalize_proxy
+from acpw.config import Backend, build_backend_env, load_backends, normalize_proxy
 from acpw.store import Store
 
 FIXTURES = Path(__file__).parent / "fixtures"
@@ -64,43 +64,6 @@ def test_backend_add_requires_name_and_cmd(tmp_path: Path, monkeypatch: pytest.M
         cli.main(["backend", "add", "opencode", "-c", "opencode 'unterminated"])
     with pytest.raises(SystemExit):
         cli.main(["backend", "add", "bad/name", "-c", "opencode acp"])
-
-
-def test_backend_add_remote_infers_ssh_host(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    cfg = tmp_path / "config.toml"
-    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
-    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-
-    assert cli.main(["backend", "add", "agy", "-r", "-c", "ssh cai /root/.local/bin/agy acp"]) == 0
-    [backend] = load_backends(cfg)
-    assert backend.cmd == ["ssh", "cai", "/root/.local/bin/agy", "acp"]
-    assert backend.bridge == BridgeConfig(name="front", host="cai")
-
-    assert cli.main(["backend", "list"]) == 0
-    assert "bridge: MCP front -> cai" in capsys.readouterr().out
-
-
-def test_backend_add_remote_keeps_ssh_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    cfg = tmp_path / "config.toml"
-    monkeypatch.setenv("ACPW_CONFIG", str(cfg))
-    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-
-    cmd_str = "ssh -p 2222 -oBatchMode=yes -l root box agent acp"
-    assert cli.main(["backend", "add", "x", "-r", "-c", cmd_str]) == 0
-    [backend] = load_backends(cfg)
-    assert backend.bridge == BridgeConfig(
-        name="front", host="box", options=["-p", "2222", "-oBatchMode=yes", "-l", "root"]
-    )
-
-
-def test_backend_add_remote_without_host_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("ACPW_CONFIG", str(tmp_path / "config.toml"))
-    monkeypatch.setenv("ACPW_HOME", str(tmp_path / "data"))
-
-    with pytest.raises(SystemExit):
-        cli.main(["backend", "add", "x", "-r", "-c", "agent acp"])
 
 
 def test_sessions_and_ls_show_activity(
@@ -843,12 +806,26 @@ def test_export_cli_current_pid_cwd_all_and_formats(tmp_path: Path, monkeypatch:
     assert "另一条会话的消息" in out_latest
     assert "另一条会话的回复" in out_latest
 
-    # 4. --all 导出当前目录全部会话，且支持 --json
+    # 4. --all 扫描全库；--cwd 可收窄；--json 带稳定元信息
     assert cli.main(["export", "--home", str(home), "--all", "--user-only", "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert [s["vsid"] for s in payload["sessions"]] == ["acpw-1", "acpw-2"]
+    assert payload["schema_version"] == 1
+    assert payload["range"] == {
+        "since": None,
+        "until": None,
+        "timezone": payload["range"]["timezone"],
+        "label": "all messages",
+    }
+    assert isinstance(payload["generated_at"], float)
+    assert [s["vsid"] for s in payload["sessions"]] == ["acpw-1", "acpw-2", "acpw-3"]
     assert all(m["role"] == "user" for s in payload["sessions"] for m in s["messages"])
-    assert [m["n"] for s in payload["sessions"] for m in s["messages"]] == [1, 2, 3]
+    assert [m["n"] for s in payload["sessions"] for m in s["messages"]] == [1, 2, 3, 4]
+
+    assert (
+        cli.main(["export", "--home", str(home), "--all", "--cwd", str(proj), "--user-only", "--json"]) == 0
+    )
+    narrowed = json.loads(capsys.readouterr().out)
+    assert [s["vsid"] for s in narrowed["sessions"]] == ["acpw-1", "acpw-2"]
 
     # 5. 按别名 ID 导出 + --days 过滤 + -o 写文件
     out_file = tmp_path / "exports" / "recent.md"
@@ -864,8 +841,87 @@ def test_export_cli_current_pid_cwd_all_and_formats(tmp_path: Path, monkeypatch:
     assert "cannot combine" in capsys.readouterr().err
     assert cli.main(["export", "--days", "-1", "--home", str(home)]) == 2
     assert "non-negative" in capsys.readouterr().err
+    assert cli.main(["export", "--days", "3", "--since", "today", "--home", str(home)]) == 2
+    assert "cannot combine --days" in capsys.readouterr().err
+    assert cli.main(["export", "--since", "not-a-date", "--home", str(home)]) == 2
+    assert "invalid --since" in capsys.readouterr().err
+    assert cli.main(["export", "--since", "tomorrow", "--until", "today", "--home", str(home)]) == 2
+    assert "earlier than" in capsys.readouterr().err
     assert cli.main(["export", "acpw-999", "--home", str(home)]) == 1
     assert "unknown session" in capsys.readouterr().err
+
+
+def test_export_since_until_range_and_empty_json(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
+    """--since/--until 使用本地半开区间；空 JSON 仍合法且退出码 0，助记别名 --after/--before 可用。"""
+    home = tmp_path / "home"
+    proj = tmp_path / "proj"
+    proj.mkdir()
+
+    with Store(home / "acpw.db") as store:
+        store.add_session("acpw-20", str(proj))
+        store.add_message("acpw-20", 1, "user", "昨天的消息")
+        store.add_message("acpw-20", 2, "user", "今天的消息")
+        store._db.execute(
+            "UPDATE messages SET ts = ? WHERE vsid = 'acpw-20' AND text = '昨天的消息'",
+            (time.time() - 36 * 3600,),
+        )
+        store._db.commit()
+
+    monkeypatch.chdir(proj)
+    monkeypatch.setattr("acpw.cli.detect_current_session", lambda *_a, **_kw: None)
+
+    # 今天 00:00 <= ts < 明天 00:00
+    assert (
+        cli.main(
+            ["export", "--home", str(home), "--user-only", "--since", "today", "--until", "tomorrow", "--json"]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert [m["text"] for s in payload["sessions"] for m in s["messages"]] == ["今天的消息"]
+    assert payload["range"]["label"] == time.strftime("%Y-%m-%d")
+    assert payload["range"]["since"] is not None
+    assert payload["range"]["until"] > payload["range"]["since"]
+    assert payload["range"]["timezone"]
+
+    # --until 为开区间：今天 00:00 之前只包含昨天的消息
+    assert cli.main(["export", "--home", str(home), "--user-only", "--until", "today", "--json"]) == 0
+    only_old = json.loads(capsys.readouterr().out)
+    assert [m["text"] for s in only_old["sessions"] for m in s["messages"]] == ["昨天的消息"]
+
+    # 助记别名
+    assert cli.main(["export", "--home", str(home), "--user-only", "--after", "today", "--before", "tomorrow"]) == 0
+    alias_out = capsys.readouterr().out
+    assert "今天的消息" in alias_out
+    assert "昨天的消息" not in alias_out
+
+    # 空结果：JSON 合法且退出码 0，Markdown 仍报错
+    assert cli.main(["export", "--home", str(home), "--since", "tomorrow", "--json"]) == 0
+    empty = json.loads(capsys.readouterr().out)
+    assert empty["sessions"] == []
+    assert empty["range"]["label"].startswith("since ")
+    assert cli.main(["export", "--home", str(home), "--since", "tomorrow"]) == 1
+    assert "no messages found" in capsys.readouterr().err
+
+
+def test_export_help_documents_ranges_and_examples(capsys: Any) -> None:
+    """export -h 必须写清时间格式、半开区间、--all 作用域与可复制示例。"""
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["export", "-h"])
+    assert exc.value.code == 0
+    text = capsys.readouterr().out
+    for expected in (
+        "--since",
+        "--until",
+        "--after",
+        "--before",
+        "--all",
+        "half-open",
+        "YYYY-MM-DD",
+        "acpw export --all --since today --until tomorrow --json",
+        "schema_version",
+    ):
+        assert expected in text
 
 
 def test_export_stop_reason_and_assistant_chars(tmp_path: Path, monkeypatch: Any, capsys: Any) -> None:
@@ -950,3 +1006,28 @@ def test_export_stop_reason_and_assistant_chars(tmp_path: Path, monkeypatch: Any
     assert "positive integer" in capsys.readouterr().err
     assert cli.main(["export", "--home", str(home), "--user-only", "--assistant-chars", "50"]) == 2
     assert "cannot combine" in capsys.readouterr().err
+
+
+def test_acp_ignores_unknown_startup_args_and_forwards_append_prompt_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Orca 等客户端可能追加 acpw 尚未识别的参数：必须容忍，并把 append prompt 文件路径透传。"""
+    prompt = tmp_path / "orca-instructions.md"
+    prompt.write_text("ORCA RULES\n", encoding="utf-8")
+    seen: dict[str, Any] = {}
+
+    def fake_acp(backend: str | None, home: str | None, append: str | None = None) -> int:
+        seen["backend"] = backend
+        seen["append"] = append
+        return 0
+
+    monkeypatch.setattr(cli, "_acp", fake_acp)
+    assert cli.main(["acp", "--brand-new-flag", "value", "--append-system-prompt-file", str(prompt)]) == 0
+    assert seen["append"] == str(prompt)
+    assert "ignoring unknown arguments" in capsys.readouterr().err
+
+
+def test_read_append_system_prompt_handles_missing_file(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli._read_append_system_prompt(None) is None
+    assert cli._read_append_system_prompt(str(tmp_path / "missing.md")) is None
+    assert "cannot read --append-system-prompt-file" in capsys.readouterr().err

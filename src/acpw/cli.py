@@ -10,6 +10,7 @@ import sys
 import time
 from collections import Counter
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
@@ -17,11 +18,9 @@ from acp import run_agent
 from acp.interfaces import Agent
 
 from acpw import __version__
-from acpw.bridge import Bridge
 from acpw.check import check_command
 from acpw.config import (
     Backend,
-    BridgeConfig,
     build_backend_env,
     config_path,
     load_backends,
@@ -29,7 +28,13 @@ from acpw.config import (
     parse_env_item,
     save_backends,
 )
-from acpw.export import detect_current_session, format_export
+from acpw.export import (
+    ExportMeta,
+    detect_current_session,
+    format_export,
+    format_range_label,
+    local_timezone_label,
+)
 from acpw.log import log
 from acpw.proxy import ProxyAgent
 from acpw.store import ExportSession, SessionEndpoint, Store, default_home
@@ -73,9 +78,6 @@ examples:
                                              # (inherits this backend's proxy and env)
   acpw backend add opencode -c "opencode acp" -e DEBUG=1
                                              # set extra env vars (repeatable)
-  acpw backend add agy -r -c 'ssh user@host "bash -lc '\''agy acp'\''"'
-                                             # remote backend: also bridges this machine's
-                                             # fs/shell via an ssh -R tunnel
 """
 
 USAGE_EXAMPLES = """\
@@ -93,12 +95,38 @@ examples:
 
 EXPORT_EXAMPLES = """\
 examples:
-  acpw export                                # export current session (inside acpw) or latest in cwd
-  acpw export --user-only                    # export user prompts only (#n + timestamp)
-  acpw export --assistant-chars 400          # keep full user prompts, truncate assistant replies to 400 chars
-  acpw export acpw-24 -o chat.md             # export a specific session to a file
-  acpw export --all --cwd /repo              # export all sessions in a directory
-  acpw export --days 7 --json                # export messages from the last 7 days as JSON
+  acpw export
+      # export the active acpw session; outside acpw, the latest session in cwd
+  acpw export acpw-24
+      # export one session (ID or alias)
+  acpw export --user-only
+      # export only user prompts, numbered #n with local timestamps
+  acpw export --assistant-chars 400
+      # keep user prompts intact, truncate each assistant reply to 400 chars
+  acpw export --since today --until tomorrow --user-only
+      # today's user prompts in the current project (local time, until exclusive)
+  acpw export --all --since today --until tomorrow --json
+      # today's messages across every project, as machine-readable JSON
+  acpw export --all --cwd /repo --since 2026-12-01 --until 2026-12-08
+      # narrow --all to one project and an absolute date range
+  acpw export --all --days 7 --assistant-chars 300 -o weekly.md
+      # rolling 7-day window, with assistant context
+  acpw export acpw-24 --json -o chat.json
+      # export one session to a file
+
+time formats for --since / --until:
+  today | yesterday | tomorrow | now
+  YYYY-MM-DD                      # local midnight
+  YYYY-MM-DD HH:MM[:SS]           # local time
+  ISO 8601, e.g. 2026-12-11T09:30:00+08:00
+
+notes:
+  --since/--until use the local timezone and form a half-open range [since, until).
+  Use --until tomorrow to include all of today.
+  --days is a rolling window and cannot be combined with --since/--until.
+  --all scans every project; add --cwd DIR to narrow it.
+  --json always emits a stable schema (schema_version, generated_at, range,
+  sessions) and exits 0 with an empty sessions list when nothing matches.
 """
 
 
@@ -115,6 +143,12 @@ def main(argv: list[str] | None = None) -> int:
     acp = sub.add_parser("acp", help="run as an ACP agent over stdio, proxying to a backend")
     acp.add_argument("--backend", default=None, help="backend for this run (default: last used)")
     acp.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
+    acp.add_argument(
+        "--append-system-prompt-file",
+        default=None,
+        metavar="PATH",
+        help="read PATH and append it to every backend session's system prompt (client tools such as Orca pass this)",
+    )
 
     http = sub.add_parser("http", help="serve as an ACP agent over Streamable HTTP")
     http.add_argument("--host", default="127.0.0.1")
@@ -148,13 +182,6 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         metavar="CMD",
         help="launch command string (required in non-interactive mode, e.g. 'agy acp')",
-    )
-    badd.add_argument(
-        "-r",
-        "--remote",
-        action="store_true",
-        help="backend runs on a remote host: also expose this machine's fs/shell to it "
-        "through an ssh -R MCP tunnel (host inferred from `ssh HOST ...`)",
     )
     badd.add_argument(
         "-x",
@@ -247,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
     export = sub.add_parser(
         "export",
         help="export session history from acpw.db",
+        description="Export session history as Markdown or stable JSON.",
         epilog=EXPORT_EXAMPLES,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -258,18 +286,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     export.add_argument(
         "--cwd",
+        metavar="DIR",
         default=None,
-        help="project directory to match (default: current working directory)",
+        help=(
+            "only include sessions from DIR (default: current directory for a single session; "
+            "with --all, no cwd filter unless this option is given)"
+        ),
     )
     export.add_argument(
         "--all",
         action="store_true",
-        help="export all non-empty sessions in --cwd instead of a single session",
+        help="export all non-empty sessions across every project (use --cwd to narrow)",
     )
     export.add_argument(
         "--user-only",
         action="store_true",
-        help="export only user messages (numbered #n with timestamps)",
+        help="export only user messages (numbered #n with local timestamps)",
     )
     export.add_argument(
         "--assistant-chars",
@@ -279,16 +311,42 @@ def main(argv: list[str] | None = None) -> int:
         help="truncate each assistant reply to N characters (default: no truncation)",
     )
     export.add_argument(
+        "--since",
+        "--after",
+        dest="since",
+        metavar="WHEN",
+        default=None,
+        help=(
+            "include messages at or after WHEN, in local time: today, yesterday, tomorrow, now, "
+            "YYYY-MM-DD, 'YYYY-MM-DD HH:MM[:SS]', or ISO 8601"
+        ),
+    )
+    export.add_argument(
+        "--until",
+        "--before",
+        dest="until",
+        metavar="WHEN",
+        default=None,
+        help=(
+            "exclude messages at or after WHEN (half-open range); same formats as --since; "
+            "use --until tomorrow to include all of today"
+        ),
+    )
+    export.add_argument(
         "--days",
         type=int,
         default=None,
-        help="only include messages from the last N days",
+        metavar="N",
+        help="only include messages from the last N days (rolling; cannot combine with --since/--until)",
     )
     export.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="output structured JSON instead of Markdown",
+        help=(
+            "output stable JSON with schema_version, generated_at, range and sessions; "
+            "emits an empty sessions list (exit 0) when nothing matches"
+        ),
     )
     export.add_argument(
         "-o",
@@ -299,9 +357,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     export.add_argument("--home", default=None, help="data directory (default: $ACPW_HOME or XDG)")
 
-    args = parser.parse_args(argv)
+    args, unknown = parser.parse_known_args(argv)
+    if unknown:
+        # 客户端（如 Orca）可能追加我们尚未支持的启动参数：忽略而不是让进程起不来
+        sys.stderr.write(f"[acpw] ignoring unknown arguments: {' '.join(unknown)}\n")
     if args.command == "acp":
-        return _acp(args.backend, args.home)
+        return _acp(args.backend, args.home, args.append_system_prompt_file)
     if args.command == "http":
         return _http(args)
     if args.command == "backend":
@@ -323,16 +384,34 @@ def _db_path(home: str | None) -> Path:
     return (Path(home) if home else default_home()) / "acpw.db"
 
 
-def _acp(explicit: str | None, home: str | None) -> int:
+def _read_append_system_prompt(path: str | None) -> str | None:
+    """读取客户端（如 Orca）通过 `--append-system-prompt-file` 传入的指令；读不到只告警，不阻止启动。"""
+    if not path:
+        return None
+    try:
+        text = Path(path).expanduser().read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        sys.stderr.write(f"[acpw] cannot read --append-system-prompt-file {path}: {exc}\n")
+        return None
+    return text or None
+
+
+def _acp(explicit: str | None, home: str | None, append_system_prompt_file: str | None = None) -> int:
     if os.environ.get("ACPW_DEBUG"):
         logging.basicConfig(level=logging.DEBUG, stream=sys.stderr)
     store = Store(_db_path(home))
     backends = load_backends(config_path())
     backend = _pick_backend(backends, explicit, store.get_setting("last_backend"))
     store.set_setting("last_backend", backend.name)
+    append_system_prompt = _read_append_system_prompt(append_system_prompt_file)
     log(f"acp start: backend {backend.name}: {' '.join(backend.cmd)}")
     agent = ProxyAgent(
-        backends, store, backend_name=backend.name, unstable=True, explicit_backend=explicit is not None
+        backends,
+        store,
+        backend_name=backend.name,
+        unstable=True,
+        explicit_backend=explicit is not None,
+        append_system_prompt=append_system_prompt,
     )
 
     async def run() -> None:
@@ -435,32 +514,6 @@ def _parse_launch_cmd(raw: str) -> list[str]:
     if not cmd:
         raise SystemExit("backend launch command is empty")
     return cmd
-
-
-_SSH_VALUED = {
-    "-b", "-c", "-D", "-E", "-F", "-i", "-J", "-L", "-l", "-m",
-    "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
-}  # fmt: skip
-
-
-def _ssh_conn(cmd: list[str]) -> tuple[str, list[str]] | None:
-    """从 `ssh [OPTIONS] HOST ...` 推断 (主机, 主机级选项)；选项会一并写进桥配置。"""
-    if not cmd or Path(cmd[0]).name != "ssh":
-        return None
-    options: list[str] = []
-    skip = False
-    for token in cmd[1:]:
-        if skip:
-            options.append(token)
-            skip = False
-            continue
-        if token.startswith("-"):
-            options.append(token)
-            if len(token) == 2 and token in _SSH_VALUED:
-                skip = True
-            continue
-        return token, options
-    return None
 
 
 def _parse_proxy(raw: str | None) -> str | None:
@@ -583,28 +636,7 @@ def _backend_add_interactive(backends: list[Backend]) -> Backend | None:
             else:
                 usage_cmd = raw_usage
 
-            bridge: BridgeConfig | None = None
-            ssh_conn = _ssh_conn(cmd)
-            if ssh_conn is not None:
-                default_remote = draft is not None and draft.bridge is not None
-                yn = "Y/n" if default_remote else "y/N"
-                while True:
-                    raw_remote = input(f"Enable experimental ssh -R fs/shell bridge? [{yn}]: ").strip().lower()
-                    if not raw_remote:
-                        use_remote = default_remote
-                        break
-                    if raw_remote in ("y", "yes"):
-                        use_remote = True
-                        break
-                    if raw_remote in ("n", "no"):
-                        use_remote = False
-                        break
-                    print("  please answer y or n")
-                if use_remote:
-                    host, options = ssh_conn
-                    bridge = BridgeConfig(name="front", host=host, options=options)
-
-            candidate = Backend(name=name, cmd=cmd, bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
+            candidate = Backend(name=name, cmd=cmd, proxy=proxy, env=env, usage_cmd=usage_cmd)
             print(f"Checking {name}...")
             if _check_backend(candidate):
                 return candidate
@@ -627,9 +659,8 @@ def _backend_add_interactive(backends: list[Backend]) -> Backend | None:
 
 def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> bool:
     """对单个后端执行 ACP 探活并打印检查结果，返回是否可用。"""
-    bridge = Bridge(backend.bridge) if backend.bridge is not None else None
     env = build_backend_env(backend)
-    report = asyncio.run(check_command(backend.cmd, cwd=cwd, bridge=bridge, env=env))
+    report = asyncio.run(check_command(backend.cmd, cwd=cwd, env=env))
     if backend.proxy:
         print(f"{indent}✓ proxy: {backend.proxy}")
     if backend.env:
@@ -654,10 +685,6 @@ def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> boo
             )
         else:
             print(f"{indent}- session/delete: unsupported (probe session may linger; harmless)")
-        if report.bridge is not None and report.bridge.startswith("up"):
-            print(f"{indent}✓ bridge: {report.bridge}")
-        elif report.bridge is not None:
-            print(f"{indent}- bridge: {report.bridge} (session created without it)")
     if report.ok:
         print(f"{indent}verdict: usable as an ACP backend")
         return True
@@ -718,14 +745,11 @@ def _backend(args: argparse.Namespace) -> int:
                 print(f"{'':<{width}}  env: {pairs}")
             if b.usage_cmd:
                 print(f"{'':<{width}}  usage: {b.usage_cmd}")
-            if b.bridge is not None:
-                print(f"{'':<{width}}  bridge: MCP {b.bridge.name} -> {b.bridge.host} (this machine's fs/shell)")
         return 0
     if args.action == "add":
         no_args = (
             args.name is None
             and args.cmd is None
-            and not args.remote
             and args.proxy is None
             and not args.env
             and args.usage is None
@@ -737,7 +761,7 @@ def _backend(args: argparse.Namespace) -> int:
         else:
             if args.name is None or args.cmd is None:
                 raise SystemExit(
-                    "usage: acpw backend add NAME -c CMD [-x URL] [-e KEY=VAL] [-u CMD] [-r]\n"
+                    "usage: acpw backend add NAME -c CMD [-x URL] [-e KEY=VAL] [-u CMD]\n"
                     '       e.g. acpw backend add opencode -c "opencode acp"'
                 )
             name = args.name.strip()
@@ -747,17 +771,7 @@ def _backend(args: argparse.Namespace) -> int:
             proxy = _parse_proxy(args.proxy)
             env = _parse_env_list(args.env)
             usage_cmd = (args.usage.strip() or None) if args.usage is not None else None
-            bridge = None
-            if args.remote:
-                conn = _ssh_conn(cmd)
-                if conn is None:
-                    raise SystemExit(
-                        "-r infers the ssh connection from a command like `ssh HOST ...`; "
-                        "for other launchers add `bridge = { host = ... }` to config.toml by hand"
-                    )
-                host, options = conn
-                bridge = BridgeConfig(name="front", host=host, options=options)
-            entry = Backend(name, cmd, bridge=bridge, proxy=proxy, env=env, usage_cmd=usage_cmd)
+            entry = Backend(name, cmd, proxy=proxy, env=env, usage_cmd=usage_cmd)
         for i, b in enumerate(backends):
             if b.name == entry.name:
                 backends[i] = entry
@@ -766,8 +780,6 @@ def _backend(args: argparse.Namespace) -> int:
             backends.append(entry)
         save_backends(path, backends)
         notes: list[str] = []
-        if entry.bridge is not None:
-            notes.append(f"bridge {entry.bridge.name} -> {entry.bridge.host}")
         if entry.proxy:
             notes.append(f"proxy {entry.proxy}")
         if entry.env:
@@ -1559,72 +1571,53 @@ def _clean(args: argparse.Namespace) -> int:
     return 0
 
 
-def _export(args: argparse.Namespace) -> int:
-    if args.session_id and args.all:
-        sys.stderr.write("acpw: cannot combine SESSION_ID with --all\n")
-        return 2
-    if args.days is not None and args.days < 0:
-        sys.stderr.write("acpw: --days must be a non-negative integer\n")
-        return 2
-    if args.assistant_chars is not None and args.assistant_chars <= 0:
-        sys.stderr.write("acpw: --assistant-chars must be a positive integer\n")
-        return 2
-    if args.assistant_chars is not None and args.user_only:
-        sys.stderr.write("acpw: cannot combine --user-only with --assistant-chars\n")
-        return 2
+def _parse_when(raw: str, *, option: str) -> float:
+    """解析 --since/--until 的本地时间；支持相对日、日期、日期时间与 ISO 8601。"""
+    value = raw.strip()
+    if not value:
+        raise ValueError(f"{option} must not be empty")
+    now = datetime.now()
+    midnight = datetime(now.year, now.month, now.day)
+    lowered = value.lower()
+    if lowered == "now":
+        return time.time()
+    if lowered == "today":
+        return midnight.timestamp()
+    if lowered == "yesterday":
+        return (midnight - timedelta(days=1)).timestamp()
+    if lowered == "tomorrow":
+        return (midnight + timedelta(days=1)).timestamp()
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ValueError(
+            f"invalid {option} value: {raw!r} "
+            "(use today, yesterday, tomorrow, now, YYYY-MM-DD, 'YYYY-MM-DD HH:MM', or ISO 8601)"
+        ) from exc
+    return parsed.timestamp()
 
-    db = _db_path(args.home)
-    if not db.exists():
-        sys.stderr.write("acpw: no sessions yet\n")
-        return 1
 
-    since_ts = (time.time() - args.days * 86400.0) if (args.days is not None and args.days > 0) else None
-    target_cwd = str(Path(args.cwd or ".").expanduser().resolve())
+def _export_meta(since: float | None, until: float | None, days: int | None) -> ExportMeta:
+    if days is not None:
+        label = f"last {days} day(s)" if days > 0 else "all messages"
+    else:
+        label = format_range_label(since, until)
+    return ExportMeta(
+        since=since,
+        until=until,
+        timezone=local_timezone_label(),
+        label=label,
+        generated_at=time.time(),
+    )
 
-    with Store(db) as store:
-        vsids: list[str]
-        if args.session_id:
-            matched = store.find_vsid_ci(args.session_id)
-            if matched is None:
-                sys.stderr.write(f"acpw: unknown session: {args.session_id}\n")
-                return 1
-            vsids = [matched]
-        elif args.all:
-            vsids = store.list_sessions_for_cwd(target_cwd, include_empty=False)
-            if not vsids:
-                sys.stderr.write(f"acpw: no sessions with messages found for {target_cwd}\n")
-                return 1
-        else:
-            detected = detect_current_session(store, cwd=target_cwd) if args.cwd is None else None
-            if detected is not None:
-                vsids = [detected]
-            else:
-                cwd_vsids = store.list_sessions_for_cwd(target_cwd, include_empty=False)
-                if not cwd_vsids:
-                    sys.stderr.write(f"acpw: no sessions with messages found for {target_cwd}\n")
-                    return 1
-                vsids = [cwd_vsids[0]]
 
-        exported: list[ExportSession] = []
-        for vsid in vsids:
-            item = store.export_session(vsid, user_only=args.user_only, since_ts=since_ts)
-            if item is not None:
-                exported.append(item)
-
-        if args.all:
-            # 多会话复盘按创建时间正序排列，并跳过时间窗口内无消息的会话
-            exported = [s for s in exported if s.messages]
-            exported.sort(key=lambda s: (s.created_at, s.vsid))
-
-        if not exported or all(not s.messages for s in exported):
-            if args.days:
-                sys.stderr.write(f"acpw: no messages found in the last {args.days} day(s)\n")
-            else:
-                sys.stderr.write("acpw: no messages to export\n")
-            return 1
-
+def _emit_export(exported: list[ExportSession], args: argparse.Namespace, meta: ExportMeta) -> int:
     rendered = format_export(
-        exported, user_only=args.user_only, as_json=args.as_json, assistant_chars=args.assistant_chars
+        exported,
+        user_only=args.user_only,
+        as_json=args.as_json,
+        assistant_chars=args.assistant_chars,
+        meta=meta,
     )
     if args.output:
         out_path = Path(args.output).expanduser()
@@ -1636,6 +1629,104 @@ def _export(args: argparse.Namespace) -> int:
     else:
         sys.stdout.write(rendered)
     return 0
+
+
+def _export(args: argparse.Namespace) -> int:
+    if args.session_id and args.all:
+        sys.stderr.write("acpw: cannot combine SESSION_ID with --all\n")
+        return 2
+    if args.days is not None and (args.since is not None or args.until is not None):
+        sys.stderr.write("acpw: cannot combine --days with --since/--until\n")
+        return 2
+    if args.days is not None and args.days < 0:
+        sys.stderr.write("acpw: --days must be a non-negative integer\n")
+        return 2
+    if args.assistant_chars is not None and args.assistant_chars <= 0:
+        sys.stderr.write("acpw: --assistant-chars must be a positive integer\n")
+        return 2
+    if args.assistant_chars is not None and args.user_only:
+        sys.stderr.write("acpw: cannot combine --user-only with --assistant-chars\n")
+        return 2
+
+    since_ts: float | None = None
+    until_ts: float | None = None
+    if args.since is not None:
+        try:
+            since_ts = _parse_when(args.since, option="--since")
+        except ValueError as exc:
+            sys.stderr.write(f"acpw: {exc}\n")
+            return 2
+    if args.until is not None:
+        try:
+            until_ts = _parse_when(args.until, option="--until")
+        except ValueError as exc:
+            sys.stderr.write(f"acpw: {exc}\n")
+            return 2
+    if since_ts is None and args.days is not None and args.days > 0:
+        since_ts = time.time() - args.days * 86400.0
+    if since_ts is not None and until_ts is not None and since_ts >= until_ts:
+        sys.stderr.write("acpw: --since must be earlier than --until\n")
+        return 2
+
+    db = _db_path(args.home)
+    if not db.exists():
+        sys.stderr.write("acpw: no sessions yet\n")
+        return 1
+
+    default_cwd = str(Path(".").resolve())
+    scope_cwd = str(Path(args.cwd).expanduser().resolve()) if args.cwd is not None else None
+    meta = _export_meta(since_ts, until_ts, args.days)
+
+    with Store(db) as store:
+        vsids: list[str]
+        if args.session_id:
+            matched = store.find_vsid_ci(args.session_id)
+            if matched is None:
+                sys.stderr.write(f"acpw: unknown session: {args.session_id}\n")
+                return 1
+            vsids = [matched]
+        elif args.all:
+            vsids = store.list_sessions_for_cwd(scope_cwd, include_empty=False)
+            if not vsids and not args.as_json:
+                where = scope_cwd if scope_cwd is not None else "any project"
+                sys.stderr.write(f"acpw: no sessions with messages found for {where}\n")
+                return 1
+        else:
+            active_cwd = scope_cwd if scope_cwd is not None else default_cwd
+            detected = detect_current_session(store, cwd=default_cwd) if args.cwd is None else None
+            if detected is not None:
+                vsids = [detected]
+            else:
+                cwd_vsids = store.list_sessions_for_cwd(active_cwd, include_empty=False)
+                if not cwd_vsids:
+                    sys.stderr.write(f"acpw: no sessions with messages found for {active_cwd}\n")
+                    return 1
+                vsids = [cwd_vsids[0]]
+
+        exported: list[ExportSession] = []
+        for vsid in vsids:
+            item = store.export_session(vsid, user_only=args.user_only, since_ts=since_ts, until_ts=until_ts)
+            if item is not None and item.messages:
+                exported.append(item)
+
+        if args.all:
+            # 多会话复盘按创建时间正序排列；时间窗口内无消息的会话已在上一步跳过
+            exported.sort(key=lambda s: (s.created_at, s.vsid))
+
+        if not exported:
+            if args.as_json:
+                # JSON 是给脚本/skill 消费的：空结果也必须是合法结构且退出码为 0
+                return _emit_export([], args, meta)
+            if since_ts is not None or until_ts is not None:
+                label = meta.label or "the requested range"
+                sys.stderr.write(f"acpw: no messages found in {label}\n")
+            elif args.days:
+                sys.stderr.write(f"acpw: no messages found in the last {args.days} day(s)\n")
+            else:
+                sys.stderr.write("acpw: no messages to export\n")
+            return 1
+
+    return _emit_export(exported, args, meta)
 
 
 def _alive(pid: int, *, proc_root: Path = Path("/proc")) -> bool:

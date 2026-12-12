@@ -71,12 +71,19 @@ from acp.schema import (
 )
 
 from acpw import __version__
-from acpw.bridge import AcpBridgeDelegate, BridgePool
 from acpw.config import Backend, build_backend_env
 from acpw.errors import BackendGone
 from acpw.export import format_export
 from acpw.log import log
-from acpw.models import dump_model, join_model, model_option, probe_models, release_session, split_model
+from acpw.models import (
+    MODEL_SEP,
+    dump_model,
+    join_model,
+    model_option,
+    probe_models,
+    release_session,
+    split_model,
+)
 from acpw.proxy.backend import BackendProcess
 from acpw.store import Store
 from acpw.usage import run_usage_command
@@ -87,12 +94,15 @@ HANDOFF_HEADER = (
 )
 HANDOFF_FOOTER = "\n\n---\n【以上为此前对话上下文，以下是用户最新消息】\n\n"
 PROBE_FAILURE_BACKOFF = 60.0
+# /acpw:model 等用户主动动作愿意等一次后台模型探测（建会话路径不等）
+MODEL_PROBE_WAIT = 10.0
 # ACP 规范将 -32000 保留给 AuthRequired，代理自身状态/业务拒绝一律使用 -32001 避免客户端误判为鉴权过期
 PROXY_ERROR_CODE = -32001
 THOUGHT_LEVEL_ID = "thought_level"
 _THOUGHT_LEVEL_COMPAT_IDS = frozenset({THOUGHT_LEVEL_ID, "effort"})
 
-YOLO_MODE_ID = "bypassPermissions"
+# 对外稳定契约：无论后端原生 yolo 叫什么（bypassPermissions/yolo/…），客户端只看到 "yolo"
+YOLO_MODE_ID = "yolo"
 YOLO_MODE = SessionMode(
     id=YOLO_MODE_ID,
     name="YOLO",
@@ -226,6 +236,7 @@ class ProxyAgent:
         *,
         unstable: bool = False,
         explicit_backend: bool = False,
+        append_system_prompt: str | None = None,
     ) -> None:
         assert backends, "at least one backend"
         self._backends = {b.name: b for b in backends}
@@ -234,6 +245,7 @@ class ProxyAgent:
         self._store = store
         self._unstable = unstable
         self._explicit_backend = explicit_backend
+        self._append_system_prompt = append_system_prompt
         self._client: Any = None
         self._client_caps: ClientCapabilities | None = None
         self._client_name: str = ""
@@ -251,7 +263,8 @@ class ProxyAgent:
         self._load_max_turns = int(os.environ.get("ACPW_LOAD_MAX_TURNS", "10"))
         self._probe_failed: dict[str, float] = {}
         self._probe_task: asyncio.Task[None] | None = None
-        self._bridges = BridgePool()
+        self._probe_pending: dict[str, Backend] = {}
+        self._spawn_task: asyncio.Task[Any] | None = None
         self._backend_lock = asyncio.Lock()
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._cleanup_tasks: set[asyncio.Task[Any]] = set()
@@ -259,7 +272,6 @@ class ProxyAgent:
 
     def on_connect(self, conn: Any) -> None:
         self._client = conn
-        self._sync_bridge_delegate()
 
     # ---- Agent 侧 ----
 
@@ -268,17 +280,13 @@ class ProxyAgent:
     ) -> InitializeResponse:
         self._client_caps = cast(ClientCapabilities, client_capabilities) if client_capabilities is not None else None
         self._client_name = _extract_client_name(client_info)
-        self._sync_bridge_delegate()
         self._init_kwargs = {
             "protocol_version": protocol_version,
             "client_capabilities": self._upgrade_client_caps(client_capabilities),
             "client_info": client_info,
         }
-        async with self._backend_lock:
-            await self._spawn_backend_locked()
-            backend_init = self._require_backend().init_response
-        assert backend_init is not None
-        caps = backend_init.agent_capabilities
+        backend_init = await self._init_backend_for_handshake()
+        caps = backend_init.agent_capabilities if backend_init is not None else None
         # 只声明 ACPW 真正实现的能力；system_prompt 由 ACPW 按后端能力自动适配或兜底注入
         session_caps = SessionCapabilities(
             list=SessionListCapabilities(),
@@ -290,7 +298,7 @@ class ProxyAgent:
             title=SessionTitleCapabilities() if self._unstable else None,
         )
         return InitializeResponse(
-            protocol_version=backend_init.protocol_version,
+            protocol_version=backend_init.protocol_version if backend_init is not None else protocol_version,
             agent_capabilities=AgentCapabilities(
                 load_session=True,
                 prompt_capabilities=caps.prompt_capabilities if caps else None,
@@ -305,9 +313,39 @@ class ProxyAgent:
                     else None
                 ),
             ),
-            auth_methods=backend_init.auth_methods,
+            auth_methods=backend_init.auth_methods if backend_init is not None else None,
             agent_info=Implementation(name="acpw", title="ACPW", version=__version__),
         )
+
+    async def _init_backend_for_handshake(self) -> InitializeResponse | None:
+        """initialize 不能被后端冷启动拖住：给握手一个短预算，超时就先回乐观能力、后台继续拉起。"""
+        existing = self._backend
+        if existing is not None and existing.alive and existing.init_response is not None:
+            return existing.init_response
+        budget = float(os.environ.get("ACPW_INIT_BACKEND_BUDGET", "5"))
+        spawn = self._spawn_task
+        if spawn is None or spawn.done():
+            spawn = asyncio.create_task(self._spawn_backend_bounded())
+            self._spawn_task = spawn
+            self._bg_tasks.add(spawn)
+            spawn.add_done_callback(self._bg_tasks.discard)
+            spawn.add_done_callback(_consume_task_result)
+        try:
+            return await asyncio.wait_for(asyncio.shield(spawn), timeout=budget)
+        except TimeoutError:
+            log(f"backend handshake not ready within {budget:.0f}s; replying with optimistic capabilities")
+            return None
+        except Exception as exc:
+            log(f"backend handshake failed during initialize: {exc!r}")
+            return None
+
+    async def _spawn_backend_bounded(self) -> InitializeResponse:
+        async with self._backend_lock:
+            await self._spawn_backend_locked()
+            backend = self._require_backend()
+            # 防止并发初始化重复拉起：已有任务在等锁时直接复用结果
+            assert backend.init_response is not None
+            return backend.init_response
 
     async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse | None:
         return cast(
@@ -348,7 +386,7 @@ class ProxyAgent:
                 system_prompt=system_prompt,
             )
             self._sessions[vsid] = sess
-            created = await self._new_session(backend, self._name, sess)
+            created = await self._new_session(backend, sess)
             self._bind(sess, created.session_id)
             self._save_backend_session(sess, turn=0)
             sess.native_modes = created.modes
@@ -377,6 +415,9 @@ class ProxyAgent:
         config_options: list[Any] | None = None,
     ) -> _Session:
         canonical = self._store.resolve_vsid(session_id)
+        if not self._store.session_exists(canonical):
+            # ACP：客户端引用一个已知层不存在的会话时用 -32002（Resource not found），不得静默新建
+            raise RequestError(-32002, f"unknown session: {session_id}")
         resolved_cwd = cwd or self._store.get_cwd(canonical) or "."
         self._store.add_session(canonical, resolved_cwd)
         sess = self._get_session(session_id, cwd=resolved_cwd)
@@ -655,15 +696,26 @@ class ProxyAgent:
             config_id = self._model_id(self._name)
 
         is_mode = self._is_mode_config(sess, config_id) and isinstance(value, str)
+        store_mode: str | None = None
         if is_mode and isinstance(value, str):
-            if value == YOLO_MODE_ID and not _has_native_yolo_session(sess):
-                await self._enable_proxy_yolo(sess)
-                return SetSessionConfigOptionResponse(
-                    config_options=self._synth_options(session_id, sess.native_config_options)
-                )
+            requested = _normalize_mode_value(value)
+            assert requested is not None
+            store_mode = requested
+            if requested == YOLO_MODE_ID:
+                native_yolo = _find_native_yolo_id(sess)
+                if native_yolo is None:
+                    await self._enable_proxy_yolo(sess)
+                    return SetSessionConfigOptionResponse(
+                        config_options=self._synth_options(session_id, sess.native_config_options)
+                    )
+                value = native_yolo
             sess.yolo = False
-            self._store.set_mode(sess.canonical_vsid, value)
-            if _mode_config_option(sess) is None and sess.native_modes is None and value == DEFAULT_FALLBACK_MODE.id:
+            self._store.set_mode(sess.canonical_vsid, store_mode)
+            if (
+                _mode_config_option(sess) is None
+                and sess.native_modes is None
+                and store_mode == DEFAULT_FALLBACK_MODE.id
+            ):
                 await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
                 return SetSessionConfigOptionResponse(
                     config_options=self._synth_options(session_id, sess.native_config_options)
@@ -701,7 +753,7 @@ class ProxyAgent:
         sess.native_config_options = list(resp.config_options) if resp.config_options is not None else None
         if is_mode and isinstance(value, str):
             self._update_native_mode_id(sess, value)
-            await self._notify_mode(session_id, value)
+            await self._notify_mode(session_id, store_mode or value)
         if is_model:
             chosen = model_option(resp.config_options)
             if chosen is not None:
@@ -716,14 +768,18 @@ class ProxyAgent:
     async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
         await self._ensure_session(session_id)
         sess = self._get_session(session_id)
-        if mode_id == YOLO_MODE_ID and not _has_native_yolo_session(sess):
-            await self._enable_proxy_yolo(sess)
-            return SetSessionModeResponse()
+        requested = _normalize_mode_value(mode_id) or mode_id
+        if requested == YOLO_MODE_ID:
+            native_yolo = _find_native_yolo_id(sess)
+            if native_yolo is None:
+                await self._enable_proxy_yolo(sess)
+                return SetSessionModeResponse()
+            mode_id = native_yolo
 
         sess.yolo = False
-        self._store.set_mode(sess.canonical_vsid, mode_id)
+        self._store.set_mode(sess.canonical_vsid, requested)
         # 后端未声明 modes 且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
-        if sess.native_modes is None and mode_id == DEFAULT_FALLBACK_MODE.id:
+        if sess.native_modes is None and requested == DEFAULT_FALLBACK_MODE.id:
             await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
             await self._notify_mode_config(sess)
             return SetSessionModeResponse()
@@ -735,7 +791,7 @@ class ProxyAgent:
             await self._call(lambda: backend.client.set_session_mode(session_id=sess.bsid, mode_id=mode_id, **kw)),
         )
         self._update_native_mode_id(sess, mode_id)
-        await self._notify_mode(session_id, mode_id)
+        await self._notify_mode(session_id, requested)
         await self._notify_mode_config(sess)
         return resp
 
@@ -784,6 +840,12 @@ class ProxyAgent:
             await backend.client.ext_notification(method, params)
 
     async def shutdown(self) -> None:
+        # initialize 期间可能仍有后台启动任务占着 _backend_lock，先取消再获取锁，避免退出被拖到请求超时
+        spawn = self._spawn_task
+        if spawn is not None and not spawn.done():
+            spawn.cancel()
+            with contextlib.suppress(BaseException):
+                await spawn
         async with self._backend_lock:
             if self._closed:
                 return
@@ -793,7 +855,6 @@ class ProxyAgent:
             self._bg_tasks.clear()
             for sess in self._sessions.values():
                 self._flush_assistant(sess)
-            await self._bridges.close_all()
             await self._stop_backend_locked()
             if self._cleanup_tasks:
                 await asyncio.gather(*list(self._cleanup_tasks), return_exceptions=True)
@@ -1084,6 +1145,11 @@ class ProxyAgent:
             return True
 
         await self._probe_missing(sess.cwd)
+        # 用户主动查/切模型时值得等一下探测结果；建会话路径仍然不等
+        probed = self._probe_task
+        if probed is not None and not probed.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(probed), timeout=MODEL_PROBE_WAIT)
         entries, current = self._model_entries(session_id)
 
         if not arg:
@@ -1092,8 +1158,18 @@ class ProxyAgent:
             else:
                 await self._notify(session_id, self._format_model_list(entries, current))
             return True
-
         target, candidates = self._resolve_model_target(session_id, arg, entries)
+        if target is None and not candidates and is_token:
+            # 模型目录还没探测完（后台任务）时，也允许按后端名直接切过去，用该后端默认模型
+            exact = next((b for b in self._backends if b.lower() == arg.strip().lower()), None)
+            if exact is not None:
+                target = _ModelEntry(
+                    index=0,
+                    backend=exact,
+                    raw_model="",
+                    full_value=f"{exact}{MODEL_SEP}",
+                    label=exact,
+                )
         if target is None and not candidates:
             # 非标识符形式的自然语言（如 "/acpw:model 这个命令是怎么实现的？"）且不匹配任何模型时，放行给 LLM
             if not is_token:
@@ -1111,22 +1187,26 @@ class ProxyAgent:
             await self._notify(session_id, self._format_model_list(candidates, current, header=header))
             return True
 
+        if not target.raw_model and target.backend == self._name:
+            await self._notify(session_id, f"当前已经是后端 {self._name}，无需切换。")
+            return True
         if target.full_value == current:
             await self._notify(session_id, f"当前已经是 {target.full_value}，无需切换。")
             return True
 
         switched_backend = target.backend != self._name
+        display = target.label if not target.raw_model else target.full_value
         try:
             resp = await self.set_config_option(self._model_id(self._name), session_id, target.full_value)
         except Exception as exc:
-            await self._notify(session_id, f"切换到 {target.full_value} 失败: {exc}")
+            await self._notify(session_id, f"切换到 {display} 失败: {exc}")
             return True
 
         if self._client is not None:
             with contextlib.suppress(Exception):
                 await self._client.session_update(session_id, ConfigOptionUpdate(config_options=resp.config_options))
         extra = "（已切换后端并交接上下文）" if switched_backend else ""
-        await self._notify(session_id, f"已切换到 {target.full_value}{extra}")
+        await self._notify(session_id, f"已切换到 {display}{extra}")
         return True
 
     def _mode_entries(self, sess: _Session) -> tuple[list[_ModeEntry], str]:
@@ -1297,12 +1377,6 @@ class ProxyAgent:
             bstate = "待重建"
         else:
             bstate = "未连接"
-        backend_cfg = self._backends.get(self._name)
-        bridge_note = (
-            f"，桥接: {backend_cfg.bridge.name} -> {backend_cfg.bridge.host}"
-            if backend_cfg is not None and backend_cfg.bridge is not None
-            else ""
-        )
 
         agg = self._aggregate(session_id)
         if agg is not None and agg.current_value:
@@ -1326,7 +1400,7 @@ class ProxyAgent:
 
         lines = [
             f"- **会话**: {session_line}",
-            f"- **后端**: `{self._name}`（{bstate}{bridge_note}）",
+            f"- **后端**: `{self._name}`（{bstate}）",
             f"- **模型**: `{model_text}`",
             f"- **模式**: {mode_text}",
             f"- **轮次**: {turns_text}",
@@ -1698,10 +1772,11 @@ class ProxyAgent:
                 current_mode_id=YOLO_MODE_ID if sess.yolo else DEFAULT_FALLBACK_MODE.id,
                 available_modes=[DEFAULT_FALLBACK_MODE, YOLO_MODE],
             )
-        if _has_native_yolo(native):
-            return native
-        modes = [*native.available_modes, YOLO_MODE]
-        current = YOLO_MODE_ID if sess.yolo else native.current_mode_id
+        modes = [YOLO_MODE if m.id.lower() in _NATIVE_YOLO_IDS else m for m in native.available_modes]
+        if not any(m.id == YOLO_MODE_ID for m in modes):
+            modes.append(YOLO_MODE)
+        native_current = _normalize_mode_value(native.current_mode_id) or native.current_mode_id
+        current = YOLO_MODE_ID if sess.yolo else native_current
         return SessionModeState(current_mode_id=current, available_modes=modes)
 
     def _update_native_mode_id(self, sess: _Session, mode_id: str) -> None:
@@ -1754,7 +1829,11 @@ class ProxyAgent:
         self, sess: _Session, backend: BackendProcess, bsid: str, *, push_update: bool
     ) -> None:
         """重建或跨后端切换后对齐模式与 YOLO 状态（持 _backend_lock 期间调用，不走 _call）。"""
-        desired = YOLO_MODE_ID if sess.yolo else self._store.get_mode(sess.canonical_vsid)
+        desired = (
+            YOLO_MODE_ID
+            if sess.yolo
+            else _normalize_mode_value(self._store.get_mode(sess.canonical_vsid))
+        )
         with self._suppress(bsid):
             if desired == YOLO_MODE_ID:
                 native_yolo = _find_native_yolo_id(sess)
@@ -1860,30 +1939,11 @@ class ProxyAgent:
 
     async def _teardown_session(self, session_id: str, *, delete_remote: bool) -> None:
         sess = self._sessions.pop(session_id, None)
-        self._bridges.revoke_session(session_id)
         if sess is None:
             return
         await self._reset_remote_session(sess, delete_remote=delete_remote)
 
     # ---- 内部 ----
-
-    def _sync_bridge_delegate(self) -> None:
-        if self._client is None:
-            self._bridges.set_delegate(None)
-            return
-        fs = getattr(self._client_caps, "fs", None) if self._client_caps is not None else None
-        delegate = AcpBridgeDelegate(
-            client=self._client,
-            can_read=bool(getattr(fs, "read_text_file", False)),
-            can_write=bool(getattr(fs, "write_text_file", False)),
-            can_terminal=bool(getattr(self._client_caps, "terminal", False)),
-            on_activity=self._touch_backend,
-        )
-        self._bridges.set_delegate(delegate)
-
-    def _touch_backend(self) -> None:
-        if self._backend is not None:
-            self._backend.touch()
 
     def _db_vsid(self, client_vsid: str) -> str:
         sess = self._sessions.get(client_vsid)
@@ -1958,10 +2018,16 @@ class ProxyAgent:
         except TimeoutError as exc:
             log(f"backend handshake timed out after {self._request_timeout:.0f}s")
             await self._stop_backend_locked()
-            raise BackendGone(f"backend handshake timeout {self._request_timeout:.0f}s") from exc
-        except BaseException:
+            raise RequestError(-32001, f"后端 {self._name} 握手超时（{self._request_timeout:.0f}s）") from exc
+        except (asyncio.CancelledError, KeyboardInterrupt, SystemExit):
             await self._stop_backend_locked()
             raise
+        except BaseException as exc:
+            await self._stop_backend_locked()
+            # 后端起不来必须是客户端能读懂的 ACP error，而不是进程静默退出或 Internal error
+            raise RequestError(
+                -32001, f"后端 {self._name} 启动失败（{' '.join(self._cmd)}）: {exc}"
+            ) from exc
         caps = init.agent_capabilities
         log(f"backend up: {' '.join(self._cmd)} (loadSession={bool(caps and caps.load_session)})")
 
@@ -1974,31 +2040,19 @@ class ProxyAgent:
         async with self._backend_lock:
             await self._stop_backend_locked()
 
-    async def _mcp_servers(self, name: str, vsid: str, extra: Any) -> tuple[Any, bool]:
-        """客户端注入的 mcpServers + 该后端配置的桥（本机 fs/shell），桥不可用时降级为原列表。"""
-        backend = self._backends.get(name)
-        if backend is None or backend.bridge is None:
-            return extra, False
-        entry = await self._bridges.mcp_server(backend, vsid)
-        if entry is None:
-            return extra, False
-        return [*(extra or []), entry], True
-
     async def _prepare_session_call(
-        self, backend: BackendProcess, name: str, sess: _Session
-    ) -> tuple[Any, bool, Callable[[bool], tuple[dict[str, Any], str | None]]]:
-        """构造 new_session / resume_session 共用的 MCP 列表、bridge 降级与 system_prompt 参数。"""
-        extra = sess.mcp_servers
-        mcp, has_bridge = await self._mcp_servers(name, sess.vsid, extra)
-        bridge_cfg = self._backends[name].bridge if name in self._backends else None
+        self, backend: BackendProcess, sess: _Session
+    ) -> tuple[Any, Callable[[], tuple[dict[str, Any], str | None]]]:
+        """构造 new_session / resume_session 共用的 MCP 列表与 system_prompt 参数。"""
         sp_mode = _system_prompt_mode(getattr(backend, "init_response", None))
 
-        def build_kwargs(use_bridge: bool) -> tuple[dict[str, Any], str | None]:
+        def build_kwargs() -> tuple[dict[str, Any], str | None]:
             kw: dict[str, Any] = {"cwd": sess.cwd}
             if sess.additional_directories is not None:
                 kw["additional_directories"] = sess.additional_directories
-            bridge_hint = _bridge_system_prompt(bridge_cfg.name) if (use_bridge and bridge_cfg is not None) else None
-            merged_sp, append_text = _merge_system_prompt(sess.system_prompt, bridge_hint)
+            merged_sp, append_text = _merge_system_prompt(
+                _prepend_system_prompt(sess.system_prompt, self._append_system_prompt), None
+            )
             if sp_mode in ("standard", "unknown"):
                 if merged_sp is not None:
                     kw["system_prompt"] = merged_sp
@@ -2010,39 +2064,23 @@ class ProxyAgent:
             # 后端未声明任何 system_prompt 能力：不在创建/恢复会话时传未知参数，留给 handoff 或首轮 prompt 兜底
             return kw, append_text
 
-        return mcp, has_bridge, build_kwargs
+        return sess.mcp_servers, build_kwargs
 
-    async def _new_session(
-        self, backend: BackendProcess, name: str, sess: _Session, *, timeout: float | None = None
-    ) -> Any:
-        """new_session 统一入口：按后端能力适配 system_prompt 并附加桥 MCP；后端拒绝桥条目时退回无桥重试一次。"""
-        extra = sess.mcp_servers
-        mcp, has_bridge, build_kwargs = await self._prepare_session_call(backend, name, sess)
+    async def _new_session(self, backend: BackendProcess, sess: _Session, *, timeout: float | None = None) -> Any:
+        """new_session 统一入口：按后端能力适配 system_prompt。"""
+        mcp, build_kwargs = await self._prepare_session_call(backend, sess)
+        kw, pending_sp = build_kwargs()
 
-        async def attempt(servers: Any, use_bridge: bool) -> Any:
-            kw, pending_sp = build_kwargs(use_bridge)
+        def factory() -> Any:
+            return backend.client.new_session(mcp_servers=mcp, **kw)
 
-            def factory() -> Any:
-                return backend.client.new_session(mcp_servers=servers, **kw)
-
-            created = (
-                await self._call(factory, locked=True)
-                if timeout is None
-                else await asyncio.wait_for(factory(), timeout=timeout)
-            )
-            sess.pending_system_prompt = pending_sp
-            return created
-
-        try:
-            return await attempt(mcp, has_bridge)
-        except BackendGone:
-            raise
-        except Exception as exc:
-            if not has_bridge:
-                raise
-            log(f"new_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
-            await self._bridges.close(name)
-            return await attempt(extra, False)
+        created = (
+            await self._call(factory, locked=True)
+            if timeout is None
+            else await asyncio.wait_for(factory(), timeout=timeout)
+        )
+        sess.pending_system_prompt = pending_sp
+        return created
 
     def _supports_resume(self, backend: BackendProcess) -> bool:
         init_resp = getattr(backend, "init_response", None)
@@ -2056,33 +2094,20 @@ class ProxyAgent:
         """重启或闲置重连时优先尝试 resume 原后端会话；接不上时清理失效映射并退回重建。"""
         if not self._supports_resume(backend):
             return None
-        extra = sess.mcp_servers
-        mcp, has_bridge, build_kwargs = await self._prepare_session_call(backend, name, sess)
+        mcp, build_kwargs = await self._prepare_session_call(backend, sess)
+        kw, pending_sp = build_kwargs()
 
-        async def attempt(servers: Any, use_bridge: bool) -> Any:
-            kw, pending_sp = build_kwargs(use_bridge)
+        try:
             with self._suppress(bsid):
                 resumed = await self._call(
-                    lambda: backend.client.resume_session(session_id=bsid, mcp_servers=servers, **kw),
+                    lambda: backend.client.resume_session(session_id=bsid, mcp_servers=mcp, **kw),
                     locked=True,
                 )
             sess.pending_system_prompt = pending_sp
             return resumed
-
-        try:
-            return await attempt(mcp, has_bridge)
         except BackendGone:
             raise
         except Exception as exc:
-            if has_bridge:
-                log(f"resume_session with bridge mcp on {name} failed: {exc!r}; retrying without it")
-                await self._bridges.close(name)
-                try:
-                    return await attempt(extra, False)
-                except BackendGone:
-                    raise
-                except Exception as exc2:
-                    exc = exc2
             log(f"resume_session {sess.canonical_vsid} ({bsid}) on {name} failed: {exc!r}; falling back to rebuild")
             self._store.clear_backend_session(sess.canonical_vsid, name)
             return None
@@ -2157,7 +2182,7 @@ class ProxyAgent:
                 self._seed_catalog(self._name, resumed.config_options)
                 log(f"resumed backend session {canonical} -> {active_bsid} ({self._name})")
             else:
-                created = await self._new_session(backend, self._name, sess)
+                created = await self._new_session(backend, sess)
                 active_bsid = created.session_id
                 self._bind(sess, active_bsid)
                 close_task = (
@@ -2293,41 +2318,47 @@ class ProxyAgent:
             self._store.set_model_choice(vsid, backend_name, chosen.current_value)
 
     async def _probe_missing(self, cwd: str) -> None:
+        """后台刷新缺失/过期的模型目录：客户端建会话不能被其它后端的探测拖慢。"""
         now = time.monotonic()
-        blocking: dict[str, Backend] = {}
-        stale: dict[str, Backend] = {}
+        targets: dict[str, Backend] = {}
         for name, backend in self._backends.items():
             if name == self._name or self._store.cached_models(name) is not None:
                 continue
             if name in self._probe_failed and now - self._probe_failed[name] < PROBE_FAILURE_BACKOFF:
                 continue
-            # 已有过期缓存时走 SWR（先用旧缓存秒返、后台异步刷新），仅首次全空时同步阻塞探测
-            if self._store.cached_models(name, ttl=None) is None:
-                blocking[name] = backend
-            else:
-                stale[name] = backend
-
-        if stale:
-            self._schedule_stale_probe(stale, cwd)
-        if blocking:
-            await self._run_probe_batch(blocking, cwd, notify_on_change=False)
+            targets[name] = backend
+        if targets:
+            self._schedule_stale_probe(targets, cwd)
 
     def _schedule_stale_probe(self, targets: dict[str, Backend], cwd: str) -> None:
-        if self._closed or (self._probe_task is not None and not self._probe_task.done()):
+        if self._closed:
+            return
+        self._probe_pending.update(targets)
+        if self._probe_task is not None and not self._probe_task.done():
             return
 
         async def _refresh() -> None:
-            try:
-                await self._run_probe_batch(targets, cwd, notify_on_change=True)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                log(f"background model probe failed: {exc!r}")
+            while self._probe_pending:
+                batch, cwd_now = dict(self._probe_pending), cwd
+                self._probe_pending.clear()
+                try:
+                    await self._run_probe_batch(batch, cwd_now, notify_on_change=True)
+                except asyncio.CancelledError:
+                    return
+                except Exception as exc:
+                    log(f"background model probe failed: {exc!r}")
+                    return
 
         task = asyncio.create_task(_refresh())
         self._probe_task = task
         self._bg_tasks.add(task)
         task.add_done_callback(self._bg_tasks.discard)
+        task.add_done_callback(lambda _t: self._reschedule_pending_probe(cwd))
+
+    def _reschedule_pending_probe(self, cwd: str) -> None:
+        """处理“刷新任务刚好结束、pending 又进来”的竞态，避免新目标一直没人探测。"""
+        if not self._closed and self._probe_pending:
+            self._schedule_stale_probe({}, cwd)
 
     async def _run_probe_batch(
         self, targets: dict[str, Backend], cwd: str, *, notify_on_change: bool
@@ -2404,25 +2435,26 @@ class ProxyAgent:
     def _synth_mode_option(self, sess: _Session | None, option: Any) -> Any:
         if sess is None or not isinstance(option, SessionConfigOptionSelect):
             return option
-        valid_values = _select_option_values(option.options)
-        synced_current = (
-            sess.native_modes.current_mode_id
-            if sess.native_modes is not None and sess.native_modes.current_mode_id in valid_values
-            else option.current_value
-        )
-        if _has_native_yolo_options(option.options):
-            if synced_current != option.current_value:
-                return option.model_copy(update={"current_value": synced_current})
-            return option
         if option.options and not isinstance(option.options[0], SessionConfigSelectOption):
             return option
-        yolo_opt = SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description)
-        return option.model_copy(
-            update={
-                "options": [*option.options, yolo_opt],
-                "current_value": YOLO_MODE_ID if sess.yolo else synced_current,
-            }
+        mapped = _map_mode_options(option.options)
+        if not any(item.value == YOLO_MODE_ID for item in _flatten_select_options(mapped)):
+            mapped = [
+                *mapped,
+                SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description),
+            ]
+        native_current = (
+            sess.native_modes.current_mode_id
+            if sess.native_modes is not None
+            else option.current_value
         )
+        current = YOLO_MODE_ID if sess.yolo else (_normalize_mode_value(native_current) or native_current)
+        valid = _select_option_values(mapped)
+        if current not in valid:
+            current = option.current_value
+        if current == option.current_value and mapped == list(option.options or []):
+            return option
+        return option.model_copy(update={"options": mapped, "current_value": current})
 
     def _synth_options(self, vsid: str, native: Any) -> list[Any]:
         sess = self._sessions.get(vsid)
@@ -2534,14 +2566,17 @@ class ProxyAgent:
             temp_bsid: str | None = None
             try:
                 await asyncio.wait_for(new.start(self._init_kwargs or {}), timeout=self._request_timeout)
-                created = await self._new_session(new, target_name, sess, timeout=self._request_timeout)
+                created = await self._new_session(new, sess, timeout=self._request_timeout)
                 temp_bsid = created.session_id
                 # 交接期间先建立反向映射并屏蔽中间状态通知（如空会话的 usage_update(0)）
                 self._b2v[temp_bsid] = vsid
                 with self._suppress(temp_bsid):
                     default_model = model_option(created.config_options)
-                    if default_model is not None and default_model.current_value == raw_model:
+                    if not raw_model or (
+                        default_model is not None and default_model.current_value == raw_model
+                    ):
                         native = list(created.config_options or [])
+                        raw_model = raw_model or str(getattr(default_model, "current_value", "") or "")
                     else:
                         resp = await asyncio.wait_for(
                             new.client.set_config_option(
@@ -2716,6 +2751,37 @@ def _select_option_values(options: Any) -> set[str]:
     return {item.value for item in _flatten_select_options(options)}
 
 
+def _consume_task_result(task: asyncio.Task[Any]) -> None:
+    """后台任务的结果已被别处等待或有意丢弃时，避免 asyncio 报 'exception was never retrieved'。"""
+    with contextlib.suppress(BaseException):
+        task.exception()
+
+
+def _normalize_mode_value(value: str | None) -> str | None:
+    """把任意后端原生 yolo id 归一成对外稳定别名 `yolo`（其余模式原样返回）。"""
+    if value is None:
+        return None
+    return YOLO_MODE_ID if value.lower() in _NATIVE_YOLO_IDS else value
+
+
+def _map_mode_options(options: Any) -> list[Any]:
+    """config option 里把原生 yolo 值替换成 `yolo`，嵌套 select 递归处理。"""
+    out: list[Any] = []
+    for item in options or []:
+        value = getattr(item, "value", None)
+        if isinstance(value, str) and value.lower() in _NATIVE_YOLO_IDS:
+            out.append(
+                SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description)
+            )
+            continue
+        sub = getattr(item, "options", None)
+        if sub and hasattr(item, "model_copy"):
+            out.append(item.model_copy(update={"options": _map_mode_options(sub)}))
+            continue
+        out.append(item)
+    return out
+
+
 def _has_native_yolo(modes: SessionModeState | None) -> bool:
     if modes is None:
         return False
@@ -2823,15 +2889,6 @@ def _prompt_text(blocks: list[Any]) -> str:
     return "".join(parts)
 
 
-def _bridge_system_prompt(bridge_name: str) -> str:
-    return (
-        "你正运行在与用户隔离的远端环境中，用户的真实项目文件和终端位于用户本机（而非你所在远端机器）。"
-        f"读取、列出、修改用户工作区文件或在用户本机执行命令时，必须优先直接使用名为 `{bridge_name}` 的 MCP 服务提供的 "
-        "fs_read / fs_write / fs_list / shell 工具，不要先尝试远端机器内置的文件或终端工具。"
-        "写文件或执行命令可能触发用户本机审批，若返回等待确认超时或被拒绝，请直接告知用户，不要自动重试。"
-    )
-
-
 def _system_prompt_mode(
     init_resp: InitializeResponse | None,
 ) -> Literal["standard", "antigravity_meta", "none", "unknown"]:
@@ -2899,6 +2956,24 @@ def _merge_system_prompt(user_sp: Any, extra_append: str | None) -> tuple[Any, s
         if isinstance(content, list):
             return {**user_sp, "content": [*content, {"type": "text", "text": extra_append}]}, append_text
     return SystemPrompt(mode="append", content=[TextContentBlock(text=append_text or extra_append)]), append_text
+
+
+def _prepend_system_prompt(user_sp: Any, prefix: str | None) -> Any:
+    """把客户端追加的指令（`--append-system-prompt-file`）拼在会话 system_prompt 之前，顺序固定。"""
+    if not prefix:
+        return user_sp
+    if user_sp is None:
+        return SystemPrompt(mode="append", content=[TextContentBlock(text=prefix)])
+    if isinstance(user_sp, SystemPrompt):
+        return user_sp.model_copy(update={"content": [TextContentBlock(text=prefix), *user_sp.content]})
+    if isinstance(user_sp, str):
+        return f"{prefix}\n\n{user_sp}" if user_sp.strip() else prefix
+    if isinstance(user_sp, dict):
+        content = user_sp.get("content")
+        if isinstance(content, list):
+            return {**user_sp, "content": [{"type": "text", "text": prefix}, *content]}
+    text = _extract_system_prompt_text(user_sp)
+    return f"{prefix}\n\n{text}" if text and text.strip() else prefix
 
 
 def _block_text(block: Any) -> str:
