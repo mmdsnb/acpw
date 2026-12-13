@@ -198,6 +198,11 @@ class BackendClient:
     ) -> MessageMcpResponse:
         self._touch()
         vsid = self._v(session_id) if session_id is not None else None
+        scoped_tcid = (
+            self.p.scope_tool_call_id(vsid, tool_call_id)
+            if vsid is not None and tool_call_id is not None
+            else tool_call_id
+        )
         return cast(
             MessageMcpResponse,
             await self._client().mcp_message(
@@ -206,7 +211,7 @@ class BackendClient:
                 method=method,
                 params=params,
                 session_id=vsid,
-                tool_call_id=tool_call_id,
+                tool_call_id=scoped_tcid,
                 **kw,
             ),
         )

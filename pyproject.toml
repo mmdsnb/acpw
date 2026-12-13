@@ -1,6 +1,6 @@
 [project]
 name = "acpw"
-version = "0.0.21"
+version = "0.0.22"
 description = "ACP session-keeping proxy: one session for the client, swappable ACP backends with context rebuild"
 classifiers = ["Development Status :: 4 - Beta"]
 readme = "README.md"

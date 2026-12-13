@@ -2579,3 +2579,82 @@ def test_new_session_does_not_block_on_other_backend_probe(tmp_path: Path, monke
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_stream_ids_scoped_per_backend_session_preventing_rebuild_collision(tmp_path: Path) -> None:
+    """后端会话重建后再次发出相同的局部 messageId（如 agy 的 step-56）或 toolCallId，不得与上一代撞号。"""
+    from acp.schema import AgentThoughtChunk, PermissionOption, ToolCallProgress, ToolCallUpdate
+
+    store = Store(tmp_path / "acpw.db")
+    agent = ProxyAgent([Backend("agy", ["echo"])], store, backend_name="agy")
+    client = _StubClient()
+    agent.on_connect(client)
+    perm_options = [PermissionOption(option_id="allow", name="Allow", kind="allow_once")]
+
+    async def run() -> None:
+        agent._backend = _StubBackendProc(_StubBackendClient())  # type: ignore[assignment]
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        sess = agent._get_session(vsid)
+        assert sess.bsid is not None
+        first_bsid = sess.bsid
+
+        # 第一代后端会话：同一次回复里的 thought + 多段 message 共享同一带前缀的 messageId；
+        # tool_call / tool_call_update / request_permission 共享同一带前缀的 toolCallId；无 messageId 保持 None。
+        client.updates.clear()
+        await agent.forward_update(
+            first_bsid,
+            AgentThoughtChunk(message_id="step-56", content=TextContentBlock(text="think-1")),
+        )
+        await agent.forward_update(
+            first_bsid,
+            AgentMessageChunk(message_id="step-56", content=TextContentBlock(text="part-a")),
+        )
+        await agent.forward_update(
+            first_bsid,
+            AgentMessageChunk(message_id="step-56", content=TextContentBlock(text="part-b")),
+        )
+        await agent.forward_update(
+            first_bsid,
+            AgentMessageChunk(content=TextContentBlock(text="anon")),
+        )
+        await agent.forward_update(first_bsid, ToolCallStart(tool_call_id="c1", title="run"))
+        await agent.forward_permission(vsid, ToolCallUpdate(tool_call_id="c1"), perm_options)
+        await agent.forward_update(first_bsid, ToolCallProgress(tool_call_id="c1", status="completed"))
+
+        gen1_events = [u for _, u in client.updates if not isinstance(u, AvailableCommandsUpdate)]
+        gen1_thought = gen1_events[0]
+        gen1_msg_a = gen1_events[1]
+        gen1_msg_b = gen1_events[2]
+        gen1_anon = gen1_events[3]
+        gen1_tc_start = gen1_events[4]
+        gen1_tc_prog = gen1_events[5]
+        gen1_perm_tc = client.permission_calls[0][1]
+
+        assert gen1_thought.message_id == gen1_msg_a.message_id == gen1_msg_b.message_id
+        assert gen1_msg_a.message_id.endswith(":step-56")
+        assert gen1_anon.message_id is None
+        assert gen1_tc_start.tool_call_id == gen1_tc_prog.tool_call_id == gen1_perm_tc.tool_call_id
+        assert gen1_tc_start.tool_call_id.endswith(":c1")
+
+        # 第二代后端会话（模拟同一虚拟会话下重建 agy 原生会话，序号从头数又数到 step-56 与 c1）
+        client.updates.clear()
+        second_bsid = f"{first_bsid}-rebuilt"
+        agent._bind(sess, second_bsid)
+        await agent.forward_update(
+            second_bsid,
+            AgentMessageChunk(message_id="step-56", content=TextContentBlock(text="gen2-reply")),
+        )
+        await agent.forward_update(second_bsid, ToolCallStart(tool_call_id="c1", title="run-2"))
+
+        gen2_events = [u for _, u in client.updates if not isinstance(u, AvailableCommandsUpdate)]
+        gen2_msg = gen2_events[0]
+        gen2_tc = gen2_events[1]
+        assert gen2_msg.message_id.endswith(":step-56")
+        assert gen2_msg.message_id != gen1_msg_a.message_id
+        assert gen2_tc.tool_call_id.endswith(":c1")
+        assert gen2_tc.tool_call_id != gen1_tc_start.tool_call_id
+
+        await agent.shutdown()
+
+    asyncio.run(run())

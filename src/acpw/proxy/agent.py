@@ -7,6 +7,7 @@ import re
 import shlex
 import tempfile
 import time
+import uuid
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from acp.schema import (
     AgentAuthCapabilities,
     AgentCapabilities,
     AgentMessageChunk,
+    AgentThoughtChunk,
     AllowedOutcome,
     AuthenticateResponse,
     AuthStatusResponse,
@@ -201,6 +203,7 @@ class _Session:
     cwd: str
     canonical_vsid: str = ""
     bsid: str | None = None
+    stream_ns: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
     turn: int = 0
     needs_rebuild: bool = False
     busy: bool = False
@@ -953,7 +956,29 @@ class ProxyAgent:
                 self._store.set_title(canonical, update.title)
             await self._client.session_update(vsid, update)
             return
-        await self._client.session_update(vsid, update)
+        await self._client.session_update(vsid, self._scope_update(sess, update))
+
+    def _scope_id(self, sess: _Session | None, raw_id: str) -> str:
+        """为后端局部 ID（如 agy 的 step-N）加会话代次前缀，防止跨重建/切换后与前端历史撞号。"""
+        if sess is None or not raw_id:
+            return raw_id
+        return f"{sess.stream_ns}:{raw_id}"
+
+    def scope_tool_call_id(self, vsid: str, tool_call_id: str) -> str:
+        return self._scope_id(self._sessions.get(vsid), tool_call_id)
+
+    def _scope_update(self, sess: _Session | None, update: Any) -> Any:
+        if sess is None:
+            return update
+        if isinstance(update, (AgentMessageChunk, AgentThoughtChunk, UserMessageChunk)):
+            if update.message_id:
+                return update.model_copy(update={"message_id": self._scope_id(sess, update.message_id)})
+            return update
+        if isinstance(update, (ToolCallStart, ToolCallProgress)):
+            if update.tool_call_id:
+                return update.model_copy(update={"tool_call_id": self._scope_id(sess, update.tool_call_id)})
+            return update
+        return update
 
     async def forward_permission(self, vsid: str, tool_call: Any, options: Any) -> RequestPermissionResponse:
         sess = self._get_session(vsid)
@@ -965,8 +990,12 @@ class ProxyAgent:
                 return RequestPermissionResponse(outcome=AllowedOutcome(option_id=chosen.option_id))
         if self._client is None:
             return RequestPermissionResponse(outcome=DeniedOutcome())
+        scoped_tool_call = tool_call
+        raw_tcid = getattr(tool_call, "tool_call_id", None)
+        if raw_tcid and hasattr(tool_call, "model_copy"):
+            scoped_tool_call = tool_call.model_copy(update={"tool_call_id": self._scope_id(sess, raw_tcid)})
         req_task: asyncio.Task[RequestPermissionResponse] = asyncio.create_task(
-            self._client.request_permission(vsid, tool_call, options)
+            self._client.request_permission(vsid, scoped_tool_call, options)
         )
         sess.perm_tasks.add(req_task)
         try:
@@ -2225,8 +2254,10 @@ class ProxyAgent:
         )
 
     def _bind(self, sess: _Session, bsid: str) -> None:
-        if sess.bsid is not None and sess.bsid != bsid:
-            self._b2v.pop(sess.bsid, None)
+        if sess.bsid != bsid:
+            if sess.bsid is not None:
+                self._b2v.pop(sess.bsid, None)
+            sess.stream_ns = uuid.uuid4().hex[:8]
         sess.bsid = bsid
         self._b2v[bsid] = sess.vsid
 
