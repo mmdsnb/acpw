@@ -98,6 +98,7 @@ const ACPW_LAUNCH_SPEC: AcpLaunchSpec = {
 | `/acpw:sync [all\|会话ID\|序号]` | 列出历史会话，或将当前会话绑定到已有会话以跨客户端（如 Toad ⇄ Zed）续聊 |
 | `/acpw:usage [后端名\|all]` | 查看当前会话上下文用量，并按后端自带代理/环境变量执行其 `usage_cmd` 查询配额 |
 | `/acpw:export [--user-only] [--json] [路径]` | 导出当前会话完整历史到文件（默认 `/tmp/<id>.md`，不刷屏、不入历史） |
+| `/acpw:reload` | 原地重启当前后端并重建会话（重载后端二进制、本地 MCP/Skill、模型目录与 `config.toml`；本次不消耗 Token，历史在下次提问自动交接） |
 
 ## 常用 CLI
 

@@ -21,6 +21,7 @@ from acp.schema import (
     CurrentModeUpdate,
     HttpMcpServer,
     ImageContentBlock,
+    Implementation,
     InitializeResponse,
     NewSessionResponse,
     PermissionOption,
@@ -538,6 +539,7 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:sync",
             "acpw:usage",
             "acpw:export",
+            "acpw:reload",
         ]
 
         sess = agent._get_session(created.session_id)
@@ -564,11 +566,12 @@ def test_acpw_commands_advertised_and_merged_with_backend_commands(tmp_path: Pat
             "acpw:sync",
             "acpw:usage",
             "acpw:export",
+            "acpw:reload",
             "model",
             "compact",
         ]
         assert "查看当前会话状态" in merged[0].description
-        assert merged[8].description == "backend native"
+        assert merged[9].description == "backend native"
         await agent.shutdown()
 
     asyncio.run(run())
@@ -993,6 +996,7 @@ def test_load_session_preserves_backend_commands_during_suppressed_restore(
             "acpw:sync",
             "acpw:usage",
             "acpw:export",
+            "acpw:reload",
             "compact",
         ]
         await agent.shutdown()
@@ -1067,6 +1071,7 @@ def test_switch_suppresses_zero_usage_and_refreshes_backend_commands(
             "acpw:sync",
             "acpw:usage",
             "acpw:export",
+            "acpw:reload",
             "new_cmd",
         ]
         await agent.shutdown()
@@ -2654,6 +2659,183 @@ def test_stream_ids_scoped_per_backend_session_preventing_rebuild_collision(tmp_
         assert gen2_msg.message_id != gen1_msg_a.message_id
         assert gen2_tc.tool_call_id.endswith(":c1")
         assert gen2_tc.tool_call_id != gen1_tc_start.tool_call_id
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_reload_command_restarts_backend_reloads_config_and_hands_off(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """/acpw:reload 原地重启后端、重读配置、刷新目录并标记 handoff，异常配置不杀现有会话。"""
+    store = Store(tmp_path / "acpw.db")
+    client = _StubClient()
+    spawn_cmds: list[list[str]] = []
+    prompt_calls: list[str] = []
+    probe_calls: list[str] = []
+    cfg_state: list[Backend] | Exception = [
+        Backend("a", ["a-v1"]),
+        Backend("b", ["b-v1"]),
+    ]
+
+    class _ReloadBackendClient(_StubBackendClient):
+        def __init__(self, version: str, models: list[str]) -> None:
+            super().__init__(models=models)
+            self._version = version
+
+        async def new_session(self, *, cwd: str, mcp_servers: Any = None, **kw: Any) -> NewSessionResponse:
+            resp = await super().new_session(cwd=cwd, mcp_servers=mcp_servers, **kw)
+            return NewSessionResponse(
+                session_id=f"{self._version}-{resp.session_id}",
+                modes=resp.modes,
+                config_options=resp.config_options,
+            )
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            txt = "".join(getattr(b, "text", "") for b in prompt)
+            prompt_calls.append(txt)
+            return PromptResponse(stop_reason="end_turn")
+
+    class _ReloadProc(_StubBackendProc):
+        def __init__(self, cmd: list[str]) -> None:
+            spawn_cmds.append(list(cmd))
+            ver = "2.0.0" if cmd == ["a-v2"] else "1.0.0"
+            models = ["m1", "m2"] if cmd == ["a-v2"] else ["m1"]
+            super().__init__(_ReloadBackendClient(ver, models))
+            self._ver = ver
+
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_info=Implementation(name="stub-a", version=self._ver),
+            )
+            return self.init_response
+
+    def fake_loader() -> list[Backend]:
+        if isinstance(cfg_state, Exception):
+            raise cfg_state
+        return list(cfg_state)
+
+    async def fake_probe(backend: Backend, cwd: str) -> dict[str, Any]:
+        probe_calls.append(backend.name)
+        return {"option_id": "model", "current": "x1", "options": [{"value": "x1", "name": "X1"}]}
+
+    monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda cmd, proxy: _ReloadProc(cmd))
+    monkeypatch.setattr("acpw.proxy.agent.probe_models", fake_probe)
+
+    agent = ProxyAgent(
+        [Backend("a", ["a-v1"]), Backend("b", ["b-v1"])],
+        store,
+        backend_name="a",
+        config_loader=fake_loader,
+    )
+    agent.on_connect(client)
+
+    async def run() -> None:
+        nonlocal cfg_state
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        await agent.prompt(vsid, [TextContentBlock(text="first message")])
+        assert len(spawn_cmds) == 1
+        assert len(prompt_calls) == 1
+        first_bsid = agent._get_session(vsid).bsid
+        first_ns = agent._get_session(vsid).stream_ns
+
+        def last_text() -> str:
+            return "".join(
+                getattr(getattr(u, "content", None), "text", "")
+                for _, u in client.updates
+                if isinstance(u, AgentMessageChunk)
+            )
+
+        # 配置解析失败：不重启后端
+        client.updates.clear()
+        cfg_state = RuntimeError("bad toml")
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload")])
+        assert len(spawn_cmds) == 1
+        assert "重读配置失败" in last_text()
+
+        # 当前后端被移除：拒绝重启，保留会话
+        client.updates.clear()
+        cfg_state = [Backend("b", ["b-v1"])]
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload")])
+        assert len(spawn_cmds) == 1
+        assert "已从配置中移除" in last_text()
+
+        # 有其它会话 busy：拒绝重启
+        other = agent._get_session("acpw-other", cwd=str(tmp_path))
+        other.busy = True
+        client.updates.clear()
+        cfg_state = [Backend("a", ["a-v2"]), Backend("c", ["c-v1"])]
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload")])
+        assert len(spawn_cmds) == 1
+        assert "正在执行中" in last_text()
+        other.busy = False
+
+        # 正常 reload：更新 config、重启后端、新版本 + 新模型 + 清空旧用量 + 触发 ConfigOptionUpdate、不发 prompt
+        agent._get_session(vsid).last_usage = UsageUpdate(used=1234, size=10000)
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload")])
+        assert spawn_cmds == [["a-v1"], ["a-v2"]]
+        assert len(prompt_calls) == 1
+        assert agent._get_session(vsid).last_usage is None
+        reply = last_text()
+        assert "2.0.0" in reply
+        assert "新增 c" in reply
+        assert "移除 b" in reply
+        assert "更新 a" in reply
+        assert agent._get_session(vsid).bsid != first_bsid
+        assert agent._get_session(vsid).stream_ns != first_ns
+        assert agent._get_session(vsid).pending_handoff is True
+        cfg_updates = [u for _, u in client.updates if isinstance(u, ConfigOptionUpdate)]
+        assert cfg_updates
+        model_vals = [o.value for o in cfg_updates[-1].config_options[0].options]
+        assert "a/m2" in model_vals
+        await asyncio.sleep(0.05)
+        assert "c" in probe_calls
+
+        # _spawn_backend_bounded 并发/重复调用必须复用已存活的后端，不能杀掉刚 reload 好的进程
+        reused = await agent._spawn_backend_bounded()
+        assert reused.agent_info is not None and reused.agent_info.version == "2.0.0"
+        assert spawn_cmds == [["a-v1"], ["a-v2"]]
+
+        # 已从配置移除或更新的后端，其过期后台探测结果不得回写缓存/退避表
+        store.cache_models("stale_removed", {"option_id": "model", "current": "old", "options": []})
+        agent._probe_failed.clear()
+        stale_targets = {"stale_removed": Backend("stale_removed", ["sr-v1"])}
+        await agent._run_probe_batch(stale_targets, str(tmp_path), notify_on_change=False)
+        assert "stale_removed" not in agent._probe_failed
+        assert store.cached_models("stale_removed", ttl=None)["current"] == "old"
+
+        # 下次发消息自动带 handoff
+        await agent.prompt(vsid, [TextContentBlock(text="follow up")])
+        assert len(prompt_calls) == 2
+        assert HANDOFF_HEADER in prompt_calls[-1]
+        assert "first message" in prompt_calls[-1]
+
+        # 非法参数提示用法；自然语言放行给 LLM
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload --bad")])
+        assert "用法" in last_text()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload 这个命令怎么用？")])
+        assert len(prompt_calls) == 3
+
+        # reload 时 spawn 成功但 new_session 失败：回滚配置并停掉新进程，避免内存错位
+        orig_new = _ReloadBackendClient.new_session
+
+        async def boom_new(self: Any, *, cwd: str, mcp_servers: Any = None, **kw: Any) -> NewSessionResponse:
+            raise RuntimeError("session init boom")
+
+        monkeypatch.setattr(_ReloadBackendClient, "new_session", boom_new)
+        cfg_state = [Backend("a", ["a-v3"]), Backend("c", ["c-v1"])]
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:reload")])
+        assert "session init boom" in last_text()
+        assert agent._cmd == ["a-v2"]
+        assert agent._backend is None
+        monkeypatch.setattr(_ReloadBackendClient, "new_session", orig_new)
 
         await agent.shutdown()
 

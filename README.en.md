@@ -98,6 +98,7 @@ Integration notes:
 | `/acpw:sync [all\|id\|index]` | List sessions or bind the current session to an existing one across clients (e.g. Toad ⇄ Zed) |
 | `/acpw:usage [backend\|all]` | Show current session context usage and run the backend's `usage_cmd` with its proxy/env |
 | `/acpw:export [--user-only] [--json] [path]` | Export the current session's full history to a file (default `/tmp/<id>.md`, not saved to history) |
+| `/acpw:reload` | Restart the current backend in place and rebuild the session (reloads binary, local MCP/Skills, model catalog, and `config.toml`; spends no tokens and hands off history on the next message) |
 
 ## CLI
 

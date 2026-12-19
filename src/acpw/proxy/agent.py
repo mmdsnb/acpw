@@ -3,15 +3,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
-import re
-import shlex
-import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass, field
-from datetime import UTC, datetime
-from pathlib import Path
 from typing import Any, Literal, cast
 
 from acp.exceptions import RequestError
@@ -24,7 +18,6 @@ from acp.schema import (
     AuthenticateResponse,
     AuthStatusResponse,
     AvailableCommand,
-    AvailableCommandInput,
     AvailableCommandsUpdate,
     ClientCapabilities,
     ClientSessionCapabilities,
@@ -47,12 +40,10 @@ from acp.schema import (
     SessionCapabilities,
     SessionCloseCapabilities,
     SessionConfigOptionSelect,
-    SessionConfigSelectOption,
     SessionDeleteCapabilities,
     SessionInfo,
     SessionInfoUpdate,
     SessionListCapabilities,
-    SessionMode,
     SessionModeState,
     SessionResumeCapabilities,
     SessionSystemPromptCapabilities,
@@ -62,12 +53,9 @@ from acp.schema import (
     SetSessionConfigOptionResponse,
     SetSessionModeResponse,
     SetSessionTitleResponse,
-    SystemPrompt,
     TextContentBlock,
     ToolCallProgress,
     ToolCallStart,
-    UnstructuredCommandInput,
-    Usage,
     UsageUpdate,
     UserMessageChunk,
 )
@@ -75,158 +63,118 @@ from acp.schema import (
 from acpw import __version__
 from acpw.config import Backend, build_backend_env
 from acpw.errors import BackendGone
-from acpw.export import format_export
 from acpw.log import log
 from acpw.models import (
-    MODEL_SEP,
-    dump_model,
-    join_model,
     model_option,
     probe_models,
     release_session,
     split_model,
 )
 from acpw.proxy.backend import BackendProcess
-from acpw.store import Store
-from acpw.usage import run_usage_command
-
-HANDOFF_HEADER = (
-    "你正在接续一个被中断、重建或切换后端的会话。下面是此前的对话上下文，"
-    "请记住这些背景，并直接回答或执行紧随其后的用户最新消息。\n\n"
+from acpw.proxy.catalog import (
+    aggregate_model_option,
+    apply_choice,
+    apply_thought_level,
+    default_entry_for_backend,
+    is_model_config,
+    model_entries,
+    model_id,
+    probe_missing,
+    record_default_model,
+    resolve_model_target,
+    run_probe_batch,
+    schedule_stale_probe,
+    seed_catalog,
+    synth_mode_option,
+    synth_options,
 )
-HANDOFF_FOOTER = "\n\n---\n【以上为此前对话上下文，以下是用户最新消息】\n\n"
-PROBE_FAILURE_BACKOFF = 60.0
-# /acpw:model 等用户主动动作愿意等一次后台模型探测（建会话路径不等）
-MODEL_PROBE_WAIT = 10.0
-# ACP 规范将 -32000 保留给 AuthRequired，代理自身状态/业务拒绝一律使用 -32001 避免客户端误判为鉴权过期
-PROXY_ERROR_CODE = -32001
-THOUGHT_LEVEL_ID = "thought_level"
-_THOUGHT_LEVEL_COMPAT_IDS = frozenset({THOUGHT_LEVEL_ID, "effort"})
-
-# 对外稳定契约：无论后端原生 yolo 叫什么（bypassPermissions/yolo/…），客户端只看到 "yolo"
-YOLO_MODE_ID = "yolo"
-YOLO_MODE = SessionMode(
-    id=YOLO_MODE_ID,
-    name="YOLO",
-    description="自动批准本次会话的工具权限请求（由 ACPW 代理放通，切回其他模式即恢复审批）",
-)
-DEFAULT_FALLBACK_MODE = SessionMode(
-    id="default",
-    name="Default",
-    description="正常模式，按需请求权限确认",
-)
-_NATIVE_YOLO_IDS = {
-    "yolo",
-    "bypasspermissions",
-    "bypass-permissions",
-    "bypass_permissions",
-    "auto-approve",
-    "auto_approve",
-}
-
-ACPW_STATUS_COMMAND = AvailableCommand(
-    name="acpw:status",
-    description="查看当前会话状态（会话 ID、标题、后端、模型、模式等）",
-)
-ACPW_MODEL_COMMAND = AvailableCommand(
-    name="acpw:model",
-    description="查看可用模型或切换后端/模型（用法: /acpw:model 或 /acpw:model <序号|后端名|后端/模型|关键词>）",
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[index | backend | backend/model]")),
-)
-ACPW_MODE_COMMAND = AvailableCommand(
-    name="acpw:mode",
-    description="查看或切换会话模式（用法: /acpw:mode 或 /acpw:mode <序号|模式名|yolo>）",
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[index | mode | yolo]")),
-)
-ACPW_RENAME_COMMAND = AvailableCommand(
-    name="acpw:rename",
-    description="重命名当前会话标题（用法: /acpw:rename <新标题>）",
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="<new title>")),
-)
-ACPW_RETRY_COMMAND = AvailableCommand(
-    name="acpw:retry",
-    description="回退上一轮并重发最后一条用户消息（用法: /acpw:retry）",
-)
-ACPW_SYNC_COMMAND = AvailableCommand(
-    name="acpw:sync",
-    description=(
-        "列出可同步会话，或将当前会话绑定到已有会话以跨端续聊（用法: /acpw:sync [all | 会话ID | 序号 | 关键词]）"
-    ),
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[all | session_id | index | keyword]")),
-)
-ACPW_USAGE_COMMAND = AvailableCommand(
-    name="acpw:usage",
-    description="查看当前会话上下文用量及后端配额（用法: /acpw:usage [后端名 | all]）",
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[backend | all]")),
-)
-ACPW_EXPORT_COMMAND = AvailableCommand(
-    name="acpw:export",
-    description="导出当前会话历史到文件（用法: /acpw:export [--user-only] [--json] [路径]）",
-    input=AvailableCommandInput(root=UnstructuredCommandInput(hint="[--user-only] [--json] [path]")),
-)
-ACPW_COMMANDS: tuple[AvailableCommand, ...] = (
-    ACPW_STATUS_COMMAND,
-    ACPW_MODEL_COMMAND,
+from acpw.proxy.commands import (
+    ACPW_COMMANDS,
+    ACPW_EXPORT_COMMAND,
     ACPW_MODE_COMMAND,
+    ACPW_MODEL_COMMAND,
+    ACPW_RELOAD_COMMAND,
     ACPW_RENAME_COMMAND,
     ACPW_RETRY_COMMAND,
+    ACPW_STATUS_COMMAND,
     ACPW_SYNC_COMMAND,
     ACPW_USAGE_COMMAND,
-    ACPW_EXPORT_COMMAND,
+    _parse_acpw_command,
+    _synth_commands,
+    maybe_handle_acpw_command,
+    prepare_retry,
 )
-_ACPW_CMD_RE = re.compile(r"^/acpw:([a-z0-9_-]+)(?:\s+(.*))?$", re.IGNORECASE)
-_CMD_ARG_TOKEN_RE = re.compile(r"^[A-Za-z0-9_./:@+-]+$")
+from acpw.proxy.handoff import (
+    _block_text,
+    _canonicalize_value,
+    _coalesce,
+    _extract_client_name,
+    _format_interrupt_notice,
+    _iso_utc,
+    _mcp_server_map,
+    _mcp_server_names,
+    _merge_system_prompt,
+    _prepend_system_prompt,
+    _prompt_text,
+    _system_prompt_mode,
+    _tail_utf8_bytes,
+    _truncate_transcript,
+)
+from acpw.proxy.modes import (
+    _find_native_yolo_id,
+    _has_native_yolo_session,
+    _mode_config_option,
+    _normalize_mode_value,
+    _pick_allow_option,
+    _select_option_values,
+    _thought_level_option,
+    enable_proxy_yolo,
+    is_mode_config,
+    notify_mode,
+    notify_mode_config,
+    reconcile_mode_after_create,
+    synth_modes,
+    update_native_mode_id,
+)
+from acpw.proxy.state import (
+    _THOUGHT_LEVEL_COMPAT_IDS,
+    DEFAULT_FALLBACK_MODE,
+    HANDOFF_FOOTER,
+    HANDOFF_HEADER,
+    MODEL_PROBE_WAIT,
+    PROBE_FAILURE_BACKOFF,
+    PROXY_ERROR_CODE,
+    THOUGHT_LEVEL_ID,
+    YOLO_MODE,
+    YOLO_MODE_ID,
+    _ModelEntry,
+    _Session,
+)
+from acpw.store import Store
 
-
-@dataclass(frozen=True)
-class _ModelEntry:
-    index: int
-    backend: str
-    raw_model: str
-    full_value: str
-    label: str
-
-
-@dataclass(frozen=True)
-class _ModeEntry:
-    index: int
-    mode_id: str
-    name: str
-    description: str | None = None
-
-
-@dataclass
-class _Session:
-    """单个虚拟会话的内存状态，收拢所有映射与参数，避免散落字段失同步。"""
-
-    vsid: str
-    cwd: str
-    canonical_vsid: str = ""
-    bsid: str | None = None
-    stream_ns: str = field(default_factory=lambda: uuid.uuid4().hex[:8])
-    turn: int = 0
-    needs_rebuild: bool = False
-    busy: bool = False
-    commands_sent: bool = False
-    yolo: bool = False
-    native_modes: SessionModeState | None = None
-    native_config_options: list[Any] | None = None
-    additional_directories: list[str] | None = None
-    mcp_servers: Any = None
-    system_prompt: Any = None
-    pending_system_prompt: str | None = None
-    pending_handoff: bool = False
-    perm_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
-    assistant_buf: list[str] = field(default_factory=list)
-    pending_break: bool = False
-    last_sync_list: list[str] = field(default_factory=list)
-    last_usage: UsageUpdate | None = None
-    last_prompt_usage: Usage | None = None
-
-    def __post_init__(self) -> None:
-        if not self.canonical_vsid:
-            self.canonical_vsid = self.vsid
-
+__all__ = [
+    "ACPW_COMMANDS",
+    "ACPW_EXPORT_COMMAND",
+    "ACPW_MODE_COMMAND",
+    "ACPW_MODEL_COMMAND",
+    "ACPW_RELOAD_COMMAND",
+    "ACPW_RENAME_COMMAND",
+    "ACPW_RETRY_COMMAND",
+    "ACPW_STATUS_COMMAND",
+    "ACPW_SYNC_COMMAND",
+    "ACPW_USAGE_COMMAND",
+    "DEFAULT_FALLBACK_MODE",
+    "HANDOFF_FOOTER",
+    "HANDOFF_HEADER",
+    "MODEL_PROBE_WAIT",
+    "PROBE_FAILURE_BACKOFF",
+    "PROXY_ERROR_CODE",
+    "THOUGHT_LEVEL_ID",
+    "YOLO_MODE",
+    "YOLO_MODE_ID",
+    "ProxyAgent",
+    "_format_interrupt_notice",
+]
 
 class ProxyAgent:
     """对客户端伪装成单个 ACP agent，内部持有可替换的后端。"""
@@ -240,6 +188,7 @@ class ProxyAgent:
         unstable: bool = False,
         explicit_backend: bool = False,
         append_system_prompt: str | None = None,
+        config_loader: Callable[[], list[Backend]] | None = None,
     ) -> None:
         assert backends, "at least one backend"
         self._backends = {b.name: b for b in backends}
@@ -249,6 +198,7 @@ class ProxyAgent:
         self._unstable = unstable
         self._explicit_backend = explicit_backend
         self._append_system_prompt = append_system_prompt
+        self._config_loader = config_loader
         self._client: Any = None
         self._client_caps: ClientCapabilities | None = None
         self._client_name: str = ""
@@ -344,6 +294,8 @@ class ProxyAgent:
 
     async def _spawn_backend_bounded(self) -> InitializeResponse:
         async with self._backend_lock:
+            if self._backend is not None and self._backend.alive and self._backend.init_response is not None:
+                return self._backend.init_response
             await self._spawn_backend_locked()
             backend = self._require_backend()
             # 防止并发初始化重复拉起：已有任务在等锁时直接复用结果
@@ -1046,886 +998,50 @@ class ProxyAgent:
         task.add_done_callback(self._bg_tasks.discard)
 
     def _model_entries(self, vsid: str) -> tuple[list[_ModelEntry], str | None]:
-        agg = self._aggregate(vsid)
-        if agg is None:
-            return [], None
-        entries: list[_ModelEntry] = []
-        for idx, opt in enumerate(agg.options, start=1):
-            backend_name, raw = split_model(opt.value)
-            bname = backend_name or self._name
-            entries.append(
-                _ModelEntry(
-                    index=idx,
-                    backend=bname,
-                    raw_model=raw,
-                    full_value=opt.value,
-                    label=opt.name or opt.value,
-                )
-            )
-        return entries, agg.current_value
+        return model_entries(self, vsid)
 
     def _default_entry_for_backend(
         self, vsid: str, backend_name: str, entries: list[_ModelEntry]
     ) -> _ModelEntry | None:
-        by_backend = [e for e in entries if e.backend == backend_name]
-        if not by_backend:
-            return None
-        chosen = self._store.model_choice(self._db_vsid(vsid), backend_name)
-        if chosen:
-            for e in by_backend:
-                if e.raw_model == chosen:
-                    return e
-        catalog = self._store.cached_models(backend_name, ttl=None) or {}
-        fallback = catalog.get("current")
-        if fallback:
-            for e in by_backend:
-                if e.raw_model == fallback:
-                    return e
-        return by_backend[0]
+        return default_entry_for_backend(self, vsid, backend_name, entries)
 
     def _resolve_model_target(
         self, vsid: str, arg: str, entries: list[_ModelEntry]
     ) -> tuple[_ModelEntry | None, list[_ModelEntry]]:
-        """解析 /acpw:model 参数：支持序号、完整值、后端名、纯模型 ID 与不区分大小写子串。"""
-        q = arg.strip()
-        ql = q.lower()
-
-        if q.isdigit():
-            idx = int(q)
-            if 1 <= idx <= len(entries):
-                return entries[idx - 1], []
-            return None, []
-
-        for e in entries:
-            if e.full_value.lower() == ql:
-                return e, []
-
-        # 精确匹配后端名 → 一键切换到该后端（沿用上次模型或默认模型）
-        for bname in self._backends:
-            if bname.lower() == ql:
-                chosen = self._default_entry_for_backend(vsid, bname, entries)
-                if chosen is not None:
-                    return chosen, []
-
-        raw_exact = [e for e in entries if e.raw_model.lower() == ql]
-        if len(raw_exact) == 1:
-            return raw_exact[0], []
-        if len(raw_exact) > 1:
-            return None, raw_exact
-
-        fuzzy = [e for e in entries if ql in e.full_value.lower() or ql in e.label.lower()]
-        if len(fuzzy) == 1:
-            return fuzzy[0], []
-        return None, fuzzy
-
-    def _format_model_list(self, entries: list[_ModelEntry], current: str | None, *, header: str | None = None) -> str:
-        lines: list[str] = []
-        if header:
-            lines.append(header)
-        elif current:
-            lines.append(f"当前模型: `{current}`")
-        grouped: dict[str, list[_ModelEntry]] = {}
-        for e in entries:
-            grouped.setdefault(e.backend, []).append(e)
-        for bname, items in grouped.items():
-            lines.append(f"\n### {bname}\n")
-            for e in items:
-                suffix = f" — {e.label}" if e.label != e.full_value else ""
-                cur = " **(当前)**" if e.full_value == current else ""
-                lines.append(f"- `{e.index}` `{e.full_value}`{suffix}{cur}")
-        lines.append("\n切换用法: `/acpw:model <序号 | 后端名 | 后端/模型 | 关键词>`")
-        return "\n".join(lines)
+        return resolve_model_target(self, vsid, arg, entries)
 
     async def _maybe_handle_acpw_command(self, session_id: str, text: str) -> bool:
-        parsed = _parse_acpw_command(text)
-        if parsed is None:
-            return False
-        cmd, arg = parsed
-        if cmd == "model":
-            return await self._handle_model_command(session_id, arg)
-        if cmd == "mode":
-            return await self._handle_mode_command(session_id, arg)
-        if cmd == "rename":
-            return await self._handle_rename_command(session_id, arg)
-        if cmd == "status":
-            return await self._handle_status_command(session_id, arg)
-        if cmd == "sync":
-            return await self._handle_sync_command(session_id, arg)
-        if cmd == "usage":
-            return await self._handle_usage_command(session_id, arg)
-        if cmd == "export":
-            return await self._handle_export_command(session_id, arg)
-        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
-            return False
-        names = "、".join(f"/{c.name}" for c in ACPW_COMMANDS)
-        await self._notify(session_id, f"未知的 ACPW 命令: `/acpw:{cmd}`\n\n可用命令: {names}")
-        return True
-
-    async def _handle_model_command(self, session_id: str, arg: str) -> bool:
-        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
-
-        sess = self._get_session(session_id)
-        try:
-            await self._ensure_session(session_id)
-        except Exception as exc:
-            if arg and not is_token:
-                return False
-            await self._notify(session_id, f"无法获取模型列表：{exc}")
-            return True
-
-        await self._probe_missing(sess.cwd)
-        # 用户主动查/切模型时值得等一下探测结果；建会话路径仍然不等
-        probed = self._probe_task
-        if probed is not None and not probed.done():
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(asyncio.shield(probed), timeout=MODEL_PROBE_WAIT)
-        entries, current = self._model_entries(session_id)
-
-        if not arg:
-            if not entries:
-                await self._notify(session_id, "当前没有可用的模型列表。")
-            else:
-                await self._notify(session_id, self._format_model_list(entries, current))
-            return True
-        target, candidates = self._resolve_model_target(session_id, arg, entries)
-        if target is None and not candidates and is_token:
-            # 模型目录还没探测完（后台任务）时，也允许按后端名直接切过去，用该后端默认模型
-            exact = next((b for b in self._backends if b.lower() == arg.strip().lower()), None)
-            if exact is not None:
-                target = _ModelEntry(
-                    index=0,
-                    backend=exact,
-                    raw_model="",
-                    full_value=f"{exact}{MODEL_SEP}",
-                    label=exact,
-                )
-        if target is None and not candidates:
-            # 非标识符形式的自然语言（如 "/acpw:model 这个命令是怎么实现的？"）且不匹配任何模型时，放行给 LLM
-            if not is_token:
-                return False
-            if not entries:
-                await self._notify(session_id, "当前没有可用的模型列表。")
-            elif arg.isdigit():
-                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:model 查看列表。")
-            else:
-                await self._notify(session_id, f"未找到匹配的模型或后端: `{arg}`\n\n发送 `/acpw:model` 查看可用列表。")
-            return True
-
-        if target is None:
-            header = f"匹配到多个模型（{arg}），请用序号或完整名称指定:"
-            await self._notify(session_id, self._format_model_list(candidates, current, header=header))
-            return True
-
-        if not target.raw_model and target.backend == self._name:
-            await self._notify(session_id, f"当前已经是后端 {self._name}，无需切换。")
-            return True
-        if target.full_value == current:
-            await self._notify(session_id, f"当前已经是 {target.full_value}，无需切换。")
-            return True
-
-        switched_backend = target.backend != self._name
-        display = target.label if not target.raw_model else target.full_value
-        try:
-            resp = await self.set_config_option(self._model_id(self._name), session_id, target.full_value)
-        except Exception as exc:
-            await self._notify(session_id, f"切换到 {display} 失败: {exc}")
-            return True
-
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.session_update(session_id, ConfigOptionUpdate(config_options=resp.config_options))
-        extra = "（已切换后端并交接上下文）" if switched_backend else ""
-        await self._notify(session_id, f"已切换到 {display}{extra}")
-        return True
-
-    def _mode_entries(self, sess: _Session) -> tuple[list[_ModeEntry], str]:
-        mode_opt = _mode_config_option(sess)
-        if sess.native_modes is None and mode_opt is not None:
-            synth_opt = self._synth_mode_option(sess, mode_opt)
-            flat = _flatten_select_options(getattr(synth_opt, "options", None))
-            entries = [
-                _ModeEntry(
-                    index=idx,
-                    mode_id=opt.value,
-                    name=opt.name or opt.value,
-                    description=getattr(opt, "description", None),
-                )
-                for idx, opt in enumerate(flat, start=1)
-            ]
-            current = str(getattr(synth_opt, "current_value", "") or (entries[0].mode_id if entries else ""))
-            return entries, current
-        modes = self._synth_modes(sess)
-        entries = [
-            _ModeEntry(index=idx, mode_id=m.id, name=m.name or m.id, description=m.description)
-            for idx, m in enumerate(modes.available_modes, start=1)
-        ]
-        return entries, modes.current_mode_id
-
-    def _resolve_mode_target(self, arg: str, entries: list[_ModeEntry]) -> tuple[_ModeEntry | None, list[_ModeEntry]]:
-        q = arg.strip()
-        ql = q.lower()
-        if q.isdigit():
-            idx = int(q)
-            if 1 <= idx <= len(entries):
-                return entries[idx - 1], []
-            return None, []
-        for e in entries:
-            if e.mode_id.lower() == ql:
-                return e, []
-        if ql == "yolo":
-            for e in entries:
-                if e.mode_id.lower() in _NATIVE_YOLO_IDS:
-                    return e, []
-        name_exact = [e for e in entries if e.name.lower() == ql]
-        if len(name_exact) == 1:
-            return name_exact[0], []
-        if len(name_exact) > 1:
-            return None, name_exact
-        fuzzy = [e for e in entries if ql in e.mode_id.lower() or ql in e.name.lower()]
-        if len(fuzzy) == 1:
-            return fuzzy[0], []
-        return None, fuzzy
-
-    def _format_mode_list(
-        self, sess: _Session, entries: list[_ModeEntry], current: str, *, header: str | None = None
-    ) -> str:
-        lines: list[str] = []
-        if header:
-            lines.append(header)
-        else:
-            proxy_tag = " [ACPW 代理放通]" if sess.yolo and not _has_native_yolo_session(sess) else ""
-            lines.append(f"当前模式: `{current}`{proxy_tag}")
-        lines.append("")
-        for e in entries:
-            label = f"`{e.mode_id}` ({e.name})" if e.name.lower() != e.mode_id.lower() else f"`{e.mode_id}`"
-            desc = f" — {e.description}" if e.description else ""
-            cur = " **(当前)**" if e.mode_id == current else ""
-            lines.append(f"- `{e.index}` {label}{desc}{cur}")
-        lines.append("\n切换用法: `/acpw:mode <序号 | 模式 ID | 名称 | yolo>`")
-        return "\n".join(lines)
-
-    async def _handle_mode_command(self, session_id: str, arg: str) -> bool:
-        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
-        sess = self._get_session(session_id)
-        try:
-            await self._ensure_session(session_id)
-        except Exception as exc:
-            if arg and not is_token:
-                return False
-            await self._notify(session_id, f"无法获取模式列表：{exc}")
-            return True
-
-        entries, current = self._mode_entries(sess)
-        if not arg:
-            if not entries:
-                await self._notify(session_id, "当前没有可用的会话模式。")
-            else:
-                await self._notify(session_id, self._format_mode_list(sess, entries, current))
-            return True
-
-        target, candidates = self._resolve_mode_target(arg, entries)
-        if target is None and not candidates:
-            if not is_token:
-                return False
-            if arg.isdigit():
-                await self._notify(session_id, f"序号超出范围（可选 1..{len(entries)}）。发送 /acpw:mode 查看列表。")
-            else:
-                await self._notify(session_id, f"未找到匹配的模式: `{arg}`\n\n发送 `/acpw:mode` 查看可用列表。")
-            return True
-
-        if target is None:
-            header = f"匹配到多个模式（{arg}），请用序号或完整 ID 指定:"
-            await self._notify(session_id, self._format_mode_list(sess, candidates, current, header=header))
-            return True
-
-        label = f"{target.mode_id} ({target.name})" if target.name.lower() != target.mode_id.lower() else target.mode_id
-        if target.mode_id == current:
-            await self._notify(session_id, f"当前已经是 {label}，无需切换。")
-            return True
-
-        try:
-            mode_opt = _mode_config_option(sess)
-            if sess.native_modes is None and mode_opt is not None:
-                resp = await self.set_config_option(mode_opt.id, session_id, target.mode_id)
-                if self._client is not None:
-                    with contextlib.suppress(Exception):
-                        await self._client.session_update(
-                            session_id, ConfigOptionUpdate(config_options=resp.config_options)
-                        )
-            else:
-                await self.set_session_mode(session_id, target.mode_id)
-        except Exception as exc:
-            await self._notify(session_id, f"切换模式为 {label} 失败: {exc}")
-            return True
-
-        extra = "（ACPW 代理自动放通）" if sess.yolo and not _has_native_yolo_session(sess) else ""
-        await self._notify(session_id, f"已切换模式为 {label}{extra}")
-        return True
-
-    async def _handle_rename_command(self, session_id: str, arg: str) -> bool:
-        if not arg:
-            current = self._store.get_title(self._db_vsid(session_id))
-            head = f"当前标题: {current}" if current else "当前会话尚未设置标题。"
-            await self._notify(session_id, f"{head}\n\n用法: `/acpw:rename <新标题>`")
-            return True
-        try:
-            resp = await self.set_session_title(session_id, arg)
-        except Exception as exc:
-            await self._notify(session_id, f"重命名失败: {exc}")
-            return True
-        if self._client is not None and resp.title is not None:
-            with contextlib.suppress(Exception):
-                await self._client.session_update(session_id, SessionInfoUpdate(title=resp.title))
-        await self._notify(session_id, f"已将会话重命名为: {resp.title}")
-        return True
-
-    async def _handle_status_command(self, session_id: str, arg: str) -> bool:
-        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
-            return False
-        sess = self._get_session(session_id)
-        ensure_err: str | None = None
-        try:
-            await self._ensure_session(session_id)
-        except Exception as exc:
-            ensure_err = str(exc)
-
-        canonical = sess.canonical_vsid
-        title = self._store.get_title(canonical)
-        session_line = f"`{canonical}` ({title})" if title else f"`{canonical}`"
-        endpoints = self._store.session_endpoints(canonical)
-        if len(endpoints) > 1:
-            linked = ", ".join(f"`{ep.vsid}`" for ep in endpoints)
-            session_line += f" — 当前 ID `{session_id}`，共 {len(endpoints)} 个绑定: {linked}"
-
-        backend_alive = self._backend is not None and self._backend.alive
-        if ensure_err:
-            bstate = f"异常 ({ensure_err})"
-        elif backend_alive and sess.bsid is not None and not sess.needs_rebuild:
-            bstate = "运行中"
-        elif sess.needs_rebuild:
-            bstate = "待重建"
-        else:
-            bstate = "未连接"
-
-        agg = self._aggregate(session_id)
-        if agg is not None and agg.current_value:
-            model_text = agg.current_value
-        else:
-            raw_choice = self._store.last_model(canonical, self._name)
-            model_text = join_model(self._name, raw_choice) if raw_choice else "未知"
-
-        entries, current_mode = self._mode_entries(sess)
-        mode_match = next((e for e in entries if e.mode_id == current_mode), None)
-        if mode_match is not None and mode_match.name.lower() != mode_match.mode_id.lower():
-            mode_text = f"`{mode_match.mode_id}` ({mode_match.name})"
-        else:
-            mode_text = f"`{current_mode or 'default'}`"
-        if sess.yolo and not _has_native_yolo_session(sess):
-            mode_text += " [ACPW 代理放通]"
-
-        turns = max(sess.turn, self._store.last_turn(canonical))
-        compacted = self._store.latest_completed(canonical) is not None
-        turns_text = f"{turns}（含历史压缩摘要）" if compacted else str(turns)
-
-        lines = [
-            f"- **会话**: {session_line}",
-            f"- **后端**: `{self._name}`（{bstate}）",
-            f"- **模型**: `{model_text}`",
-            f"- **模式**: {mode_text}",
-            f"- **轮次**: {turns_text}",
-            f"- **目录**: `{sess.cwd}`",
-        ]
-        await self._notify(session_id, "\n".join(lines))
-        return True
-
-    async def _handle_usage_command(self, session_id: str, arg: str) -> bool:
-        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
-            return False
-        sess = self._get_session(session_id)
-        lines = _format_session_usage(sess)
-
-        targets: list[Backend] = []
-        if not arg:
-            current = self._backends.get(self._name)
-            if current is not None and current.usage_cmd:
-                targets = [current]
-            else:
-                lines.append(
-                    f"- **后端配额（`{self._name}`）**: 未配置用量查询命令（可在终端运行 `acpw backend add` 配置）"
-                )
-                others = [b.name for b in self._backends.values() if b.usage_cmd]
-                if others:
-                    other_tags = "、".join(f"`{n}`" for n in others)
-                    lines.append(
-                        f"- **已配置用量查询的后端**: {other_tags}"
-                        f"（可发送 `/acpw:usage {others[0]}` 或 `/acpw:usage all`）"
-                    )
-        elif arg.lower() == "all":
-            targets = [b for b in self._backends.values() if b.usage_cmd]
-            if not targets:
-                lines.append("- **后端配额**: 尚无后端配置用量查询命令（可在终端运行 `acpw backend add` 配置）")
-        else:
-            matched: Backend | None = self._backends.get(arg)
-            if matched is None:
-                ql = arg.lower()
-                ci = [b for b in self._backends.values() if b.name.lower() == ql]
-                matched = ci[0] if len(ci) == 1 else None
-            if matched is None:
-                avail = "、".join(f"`{n}`" for n in self._backends)
-                await self._notify(
-                    session_id,
-                    f"未找到后端: `{arg}`（可用后端: {avail}；查看全部已配置后端请用 `/acpw:usage all`）",
-                )
-                return True
-            if matched.usage_cmd:
-                targets = [matched]
-            else:
-                lines.append(
-                    f"- **后端配额（`{matched.name}`）**: 未配置用量查询命令（可在终端运行 `acpw backend add` 配置）"
-                )
-
-        if targets:
-            results = await asyncio.gather(*(run_usage_command(b, cwd=sess.cwd) for b in targets))
-            for res in results:
-                lines.append(f"\n### {res.backend}（`{res.cmd}`）\n")
-                if res.ok:
-                    if res.output:
-                        fence = "````" if "```" in res.output else "```"
-                        lines.append(f"{fence}text\n{res.output}\n{fence}")
-                    else:
-                        lines.append("(无输出)")
-                else:
-                    lines.append(f"查询失败：{res.error or '命令执行失败'}")
-
-        await self._notify(session_id, "\n".join(lines))
-        return True
-
-    async def _handle_export_command(self, session_id: str, arg: str) -> bool:
-        user_only = False
-        as_json = False
-        raw_path: str | None = None
-        if arg:
-            try:
-                tokens = shlex.split(arg)
-            except ValueError:
-                return False
-            for tok in tokens:
-                if tok in ("--user-only", "-u"):
-                    user_only = True
-                elif tok == "--json":
-                    as_json = True
-                elif tok.startswith("-"):
-                    await self._notify(
-                        session_id,
-                        f"未知选项: `{tok}`\n\n用法: `/acpw:export [--user-only] [--json] [路径]`",
-                    )
-                    return True
-                elif raw_path is None:
-                    is_path_like = (
-                        bool(_CMD_ARG_TOKEN_RE.match(tok))
-                        or "/" in tok
-                        or "\\" in tok
-                        or tok.startswith("~")
-                    )
-                    if not is_path_like:
-                        return False
-                    raw_path = tok
-                else:
-                    return False
-
-        sess = self._get_session(session_id)
-        canonical = sess.canonical_vsid
-        exported = self._store.export_session(canonical, user_only=user_only)
-        if exported is None or not exported.messages:
-            await self._notify(session_id, "当前会话暂无可导出的历史消息。")
-            return True
-
-        ext = "json" if as_json else "md"
-        default_name = f"{canonical}{'-user' if user_only else ''}.{ext}"
-        if raw_path:
-            target = Path(raw_path).expanduser()
-            if not target.is_absolute():
-                target = Path(sess.cwd) / target
-            if raw_path.endswith(("/", os.sep)) or target.is_dir():
-                target = target / default_name
-        else:
-            target = Path(tempfile.gettempdir()) / default_name
-
-        content = format_export([exported], user_only=user_only, as_json=as_json)
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
-        except OSError as exc:
-            await self._notify(session_id, f"导出失败: {exc}")
-            return True
-
-        mode_label = "仅用户原话" if user_only else "完整对话"
-        fmt_label = "JSON" if as_json else "Markdown"
-        size_kb = len(content.encode("utf-8")) / 1024
-        await self._notify(
-            session_id,
-            "\n".join(
-                [
-                    f"已导出当前会话 `{canonical}`（{mode_label} · {fmt_label} · {len(exported.messages)} 条）",
-                    f"- **文件**: `{target}`（{size_kb:.1f} KB）",
-                ]
-            ),
-        )
-        return True
-
-    def _format_sync_list(
-        self,
-        rows: list[tuple[str, str, str | None, str | None, int, float]],
-        *,
-        header: str,
-        show_cwd: bool,
-    ) -> str:
-        lines = [header, ""]
-        for idx, (vsid, row_cwd, title, backend, turns, updated_at) in enumerate(rows, start=1):
-            label = _preview_text(title or self._store.first_user_text(vsid) or "(无标题)", 48)
-            model = self._store.last_model(vsid, backend) if backend else None
-            model_tag = join_model(backend, model) if backend and model else (backend or "未知后端")
-            eps = self._store.session_endpoints(vsid)
-            id_tag = f"`{vsid}` (+{len(eps) - 1})" if len(eps) > 1 else f"`{vsid}`"
-            stamp = time.strftime("%m-%d %H:%M", time.localtime(updated_at))
-            cwd_part = f" · `{row_cwd}`" if show_cwd else ""
-            lines.append(f"- `{idx}` {id_tag} — **{label}**（{turns} 轮 · `{model_tag}` · {stamp}{cwd_part}）")
-        lines.append("\n绑定用法: `/acpw:sync <会话ID | 序号>`；查看全部目录: `/acpw:sync all`")
-        return "\n".join(lines)
-
-    async def _handle_sync_command(self, session_id: str, arg: str) -> bool:
-        is_token = bool(arg) and bool(_CMD_ARG_TOKEN_RE.match(arg))
-        sess = self._get_session(session_id)
-
-        if not arg or arg.lower() == "all":
-            show_all = arg.lower() == "all"
-            rows = self._store.list_syncable_sessions(
-                exclude_canonical=sess.canonical_vsid,
-                cwd=None if show_all else sess.cwd,
-                limit=20,
-            )
-            fell_back = False
-            if not show_all and not rows:
-                rows = self._store.list_syncable_sessions(
-                    exclude_canonical=sess.canonical_vsid,
-                    cwd=None,
-                    limit=20,
-                )
-                fell_back = bool(rows)
-            if not rows:
-                await self._notify(session_id, "当前没有可同步的历史会话。")
-                return True
-            sess.last_sync_list = [r[0] for r in rows]
-            if show_all:
-                header = "可同步的历史会话（全部目录）："
-            elif fell_back:
-                header = f"当前目录 `{sess.cwd}` 暂无历史会话，以下为全部目录的最近会话："
-            else:
-                header = f"可同步的历史会话（当前目录 `{sess.cwd}`）："
-            await self._notify(session_id, self._format_sync_list(rows, header=header, show_cwd=show_all or fell_back))
-            return True
-
-        target_id: str | None = None
-        if arg.isdigit():
-            idx = int(arg)
-            pool = sess.last_sync_list
-            if not pool:
-                rows = self._store.list_syncable_sessions(
-                    exclude_canonical=sess.canonical_vsid, cwd=sess.cwd, limit=20
-                ) or self._store.list_syncable_sessions(exclude_canonical=sess.canonical_vsid, cwd=None, limit=20)
-                pool = [r[0] for r in rows]
-                sess.last_sync_list = pool
-            if 1 <= idx <= len(pool):
-                target_id = pool[idx - 1]
-            else:
-                if not pool:
-                    await self._notify(session_id, "当前没有可同步的历史会话。")
-                else:
-                    await self._notify(
-                        session_id, f"序号超出范围（可选 1..{len(pool)}）。发送 `/acpw:sync` 查看列表。"
-                    )
-                return True
-        else:
-            exact = self._store.find_vsid_ci(arg)
-            if exact is not None:
-                target_id = exact
-            else:
-                ql = arg.lower()
-                all_rows = self._store.list_syncable_sessions(
-                    exclude_canonical=sess.canonical_vsid, cwd=None, limit=50
-                )
-                matched = [
-                    r
-                    for r in all_rows
-                    if ql in r[0].lower()
-                    or ql in (r[2] or "").lower()
-                    or ql in (self._store.first_user_text(r[0]) or "").lower()
-                ]
-                if len(matched) == 1:
-                    target_id = matched[0][0]
-                elif len(matched) > 1:
-                    sess.last_sync_list = [r[0] for r in matched]
-                    await self._notify(
-                        session_id,
-                        self._format_sync_list(
-                            matched, header=f"匹配到多个会话（{arg}），请用 ID 或序号指定：", show_cwd=True
-                        ),
-                    )
-                    return True
-                else:
-                    if not is_token:
-                        return False
-                    await self._notify(
-                        session_id, f"未找到匹配的会话: `{arg}`\n\n发送 `/acpw:sync` 查看可同步会话列表。"
-                    )
-                    return True
-
-        assert target_id is not None
-        try:
-            canonical = self._store.bind_alias(
-                session_id,
-                target_id,
-                client_name=self._client_name,
-                backend=self._name,
-                pid=os.getpid(),
-            )
-        except ValueError as exc:
-            await self._notify(session_id, str(exc))
-            return True
-
-        sess.canonical_vsid = canonical
-        sess.turn = self._store.last_turn(canonical)
-        sess.assistant_buf.clear()
-        sess.pending_break = False
-        sess.yolo = False
-        await self._reset_remote_session(sess, delete_remote=False)
-        self._store.clear_backend_session(canonical, self._name)
-        sess.needs_rebuild = True
-
-        prev_backend = self._name
-        switch_err: str | None = None
-        try:
-            await self._align_backend_for_restore(session_id, force=True)
-            await self._ensure_session(session_id)
-            self._touch(session_id)
-            await self._probe_missing(sess.cwd)
-        except Exception as exc:
-            switch_err = str(exc)
-            self._touch(session_id)
-
-        title = self._store.get_title(canonical)
-        if self._client is not None:
-            with contextlib.suppress(Exception):
-                await self._client.session_update(
-                    session_id,
-                    ConfigOptionUpdate(config_options=self._synth_options(session_id, sess.native_config_options)),
-                )
-            await self._notify_mode(session_id, self._synth_modes(sess).current_mode_id)
-            if title is not None:
-                with contextlib.suppress(Exception):
-                    await self._client.session_update(session_id, SessionInfoUpdate(title=title))
-            if self._name != prev_backend or (sess.bsid is not None and sess.bsid in self._pending_commands):
-                pending = self._pending_commands.pop(sess.bsid, None) if sess.bsid is not None else None
-                await self._push_commands(sess, pending)
-
-        agg = self._aggregate(session_id)
-        raw_choice = self._store.last_model(canonical, self._name)
-        model_text = (
-            agg.current_value
-            if agg is not None and agg.current_value
-            else (join_model(self._name, raw_choice) if raw_choice else self._name)
-        )
-        turns = self._store.last_turn(canonical)
-        title_part = f"（{title}）" if title else ""
-        via_part = f"经 `{target_id}` " if target_id != canonical else ""
-        lines = [
-            f"会话已同步：`{session_id}` → {via_part}`{canonical}`{title_part}",
-            "",
-            f"- **后端 / 模型**: `{model_text}`",
-            f"- **轮次**: {turns}",
-        ]
-        if switch_err:
-            lines.append(f"- **注意**: 后端自动对齐失败（将在下一条消息时重试）：{switch_err}")
-
-        recent = self._store.recent_messages(canonical, limit=5)
-        if recent:
-            lines.append(f"\n### 最近 {len(recent)} 条消息\n")
-            for idx, (role, text) in enumerate(recent, start=1):
-                who = "用户" if role == "user" else "助手"
-                snippet = _preview_text(text, 240)
-                lines.append(f"- `{idx}` **{who}**: {snippet}")
-        else:
-            lines.append("\n（该会话暂无历史消息）")
-
-        await self._notify(session_id, "\n".join(lines))
-        return True
+        return await maybe_handle_acpw_command(self, session_id, text)
 
     async def _prepare_retry(
         self, session_id: str, arg: str
     ) -> list[Any] | Literal["handled", "passthrough"]:
-        if arg and not _CMD_ARG_TOKEN_RE.match(arg):
-            return "passthrough"
-        if arg:
-            await self._notify(session_id, "用法: `/acpw:retry`（无需参数，回退上一轮并重发最后一条用户消息）")
-            return "handled"
-        sess = self._get_session(session_id)
-        canonical = sess.canonical_vsid
-        try:
-            rolled = self._store.rollback_last_user_turn(canonical)
-        except ValueError as exc:
-            await self._notify(session_id, str(exc))
-            return "handled"
-        if rolled is None:
-            await self._notify(session_id, "当前会话还没有可重试的用户消息。")
-            return "handled"
-        retry_text, _rolled_turn = rolled
-        sess.turn = self._store.last_turn(canonical)
-        sess.assistant_buf.clear()
-        sess.pending_break = False
-        await self._reset_remote_session(sess, delete_remote=False)
-        self._store.clear_backend_session(canonical, self._name)
-        sess.needs_rebuild = True
-        preview = " ".join(retry_text.split())
-        if len(preview) > 60:
-            preview = preview[:59] + "…"
-        await self._notify(session_id, f"正在重试上一轮：`{preview}`\n\n")
-        return [TextContentBlock(text=retry_text)]
+        return await prepare_retry(self, session_id, arg)
 
     # ---- 模式与代理层 YOLO ----
 
     def _synth_modes(self, sess: _Session) -> SessionModeState:
-        """合成会话模式：若后端未原生声明 YOLO，则补充代理层 bypassPermissions(YOLO) 选项。"""
-        native = sess.native_modes
-        if native is None:
-            return SessionModeState(
-                current_mode_id=YOLO_MODE_ID if sess.yolo else DEFAULT_FALLBACK_MODE.id,
-                available_modes=[DEFAULT_FALLBACK_MODE, YOLO_MODE],
-            )
-        modes = [YOLO_MODE if m.id.lower() in _NATIVE_YOLO_IDS else m for m in native.available_modes]
-        if not any(m.id == YOLO_MODE_ID for m in modes):
-            modes.append(YOLO_MODE)
-        native_current = _normalize_mode_value(native.current_mode_id) or native.current_mode_id
-        current = YOLO_MODE_ID if sess.yolo else native_current
-        return SessionModeState(current_mode_id=current, available_modes=modes)
+        return synth_modes(sess)
 
     def _update_native_mode_id(self, sess: _Session, mode_id: str) -> None:
-        if sess.native_modes is not None:
-            sess.native_modes = sess.native_modes.model_copy(update={"current_mode_id": mode_id})
+        update_native_mode_id(sess, mode_id)
 
     def _is_mode_config(self, sess: _Session, config_id: str) -> bool:
-        if config_id == "mode":
-            return True
-        for opt in sess.native_config_options or []:
-            if getattr(opt, "category", None) == "mode" and getattr(opt, "id", None) == config_id:
-                return True
-        return False
+        return is_mode_config(sess, config_id)
 
     async def _enable_proxy_yolo(self, sess: _Session) -> None:
-        """开启代理层 YOLO：若后端正停在 plan 模式，先切回执行模式避免卡在只读态。"""
-        native = sess.native_modes
-        if native is not None and native.current_mode_id.lower() == "plan":
-            fallback = _pick_non_plan_mode(native)
-            if fallback is not None and sess.bsid is not None and self._backend is not None and self._backend.alive:
-                try:
-                    await self._call(
-                        lambda: self._require_backend().client.set_session_mode(session_id=sess.bsid, mode_id=fallback)
-                    )
-                    self._update_native_mode_id(sess, fallback)
-                except Exception as exc:
-                    log(f"leave plan mode before yolo on {sess.vsid} failed: {exc!r}")
-        sess.yolo = True
-        self._store.set_mode(sess.canonical_vsid, YOLO_MODE_ID)
-        log(f"mode {sess.canonical_vsid}: {YOLO_MODE_ID} (proxy yolo)")
-        await self._notify_mode(sess.vsid, YOLO_MODE_ID)
-        await self._notify_mode_config(sess)
+        await enable_proxy_yolo(self, sess)
 
     async def _notify_mode(self, vsid: str, mode_id: str) -> None:
-        if self._client is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._client.session_update(vsid, CurrentModeUpdate(current_mode_id=mode_id))
+        await notify_mode(self, vsid, mode_id)
 
     async def _notify_mode_config(self, sess: _Session) -> None:
-        if self._client is None or _mode_config_option(sess) is None:
-            return
-        with contextlib.suppress(Exception):
-            await self._client.session_update(
-                sess.vsid,
-                ConfigOptionUpdate(config_options=self._synth_options(sess.vsid, sess.native_config_options)),
-            )
+        await notify_mode_config(self, sess)
 
     async def _reconcile_mode_after_create(
         self, sess: _Session, backend: BackendProcess, bsid: str, *, push_update: bool
     ) -> None:
-        """重建或跨后端切换后对齐模式与 YOLO 状态（持 _backend_lock 期间调用，不走 _call）。"""
-        desired = (
-            YOLO_MODE_ID
-            if sess.yolo
-            else _normalize_mode_value(self._store.get_mode(sess.canonical_vsid))
-        )
-        with self._suppress(bsid):
-            if desired == YOLO_MODE_ID:
-                native_yolo = _find_native_yolo_id(sess)
-                if native_yolo is not None:
-                    sess.yolo = False
-                    mode_opt = _mode_config_option(sess)
-                    cur = (
-                        sess.native_modes.current_mode_id
-                        if sess.native_modes is not None
-                        else getattr(mode_opt, "current_value", None)
-                    )
-                    if cur != native_yolo:
-                        try:
-                            if sess.native_modes is not None:
-                                await asyncio.wait_for(
-                                    backend.client.set_session_mode(session_id=bsid, mode_id=native_yolo),
-                                    timeout=self._request_timeout,
-                                )
-                                self._update_native_mode_id(sess, native_yolo)
-                            elif mode_opt is not None:
-                                resp = await asyncio.wait_for(
-                                    backend.client.set_config_option(
-                                        config_id=mode_opt.id, session_id=bsid, value=native_yolo
-                                    ),
-                                    timeout=self._request_timeout,
-                                )
-                                if resp.config_options is not None:
-                                    sess.native_config_options = list(resp.config_options)
-                        except Exception as exc:
-                            log(f"reconcile native yolo {native_yolo} on {sess.vsid} failed: {exc!r}")
-                else:
-                    sess.yolo = True
-                    native = sess.native_modes
-                    if native is not None and native.current_mode_id.lower() == "plan":
-                        fallback = _pick_non_plan_mode(native)
-                        if fallback is not None:
-                            try:
-                                await asyncio.wait_for(
-                                    backend.client.set_session_mode(session_id=bsid, mode_id=fallback),
-                                    timeout=self._request_timeout,
-                                )
-                                self._update_native_mode_id(sess, fallback)
-                            except Exception as exc:
-                                log(f"leave plan mode on rebuild {sess.vsid} failed: {exc!r}")
-            else:
-                sess.yolo = False
-                native = sess.native_modes
-                if (
-                    desired is not None
-                    and native is not None
-                    and any(m.id == desired for m in native.available_modes)
-                    and native.current_mode_id != desired
-                ):
-                    try:
-                        await asyncio.wait_for(
-                            backend.client.set_session_mode(session_id=bsid, mode_id=desired),
-                            timeout=self._request_timeout,
-                        )
-                        self._update_native_mode_id(sess, desired)
-                    except Exception as exc:
-                        log(f"restore mode {desired} on {sess.vsid} failed: {exc!r}")
-        if push_update:
-            await self._notify_mode(sess.vsid, self._synth_modes(sess).current_mode_id)
+        await reconcile_mode_after_create(self, sess, backend, bsid, push_update=push_update)
 
     async def _apply_initial_config_options(self, session_id: str, config_options: list[Any]) -> None:
         for opt in config_options:
@@ -2336,209 +1452,39 @@ class ProxyAgent:
     # ---- 模型目录：把各后端的模型合成一个选择器，值编码为 backend/model ----
 
     def _seed_catalog(self, name: str, native: Any) -> None:
-        data = dump_model(model_option(native))
-        if data is not None:
-            self._store.cache_models(name, data)
+        seed_catalog(self, name, native)
 
     def _record_default_model(self, vsid: str, backend_name: str, native: Any) -> None:
-        """首次建会话或重建无显式选择时记下后端实际默认模型，便于 acpw status 与 /acpw:status 准确展示。"""
-        if self._store.model_choice(vsid, backend_name) is not None:
-            return
-        chosen = model_option(native)
-        if chosen is not None and chosen.current_value:
-            self._store.set_model_choice(vsid, backend_name, chosen.current_value)
+        record_default_model(self, vsid, backend_name, native)
 
     async def _probe_missing(self, cwd: str) -> None:
-        """后台刷新缺失/过期的模型目录：客户端建会话不能被其它后端的探测拖慢。"""
-        now = time.monotonic()
-        targets: dict[str, Backend] = {}
-        for name, backend in self._backends.items():
-            if name == self._name or self._store.cached_models(name) is not None:
-                continue
-            if name in self._probe_failed and now - self._probe_failed[name] < PROBE_FAILURE_BACKOFF:
-                continue
-            targets[name] = backend
-        if targets:
-            self._schedule_stale_probe(targets, cwd)
+        await probe_missing(self, cwd)
 
     def _schedule_stale_probe(self, targets: dict[str, Backend], cwd: str) -> None:
-        if self._closed:
-            return
-        self._probe_pending.update(targets)
-        if self._probe_task is not None and not self._probe_task.done():
-            return
-
-        async def _refresh() -> None:
-            while self._probe_pending:
-                batch, cwd_now = dict(self._probe_pending), cwd
-                self._probe_pending.clear()
-                try:
-                    await self._run_probe_batch(batch, cwd_now, notify_on_change=True)
-                except asyncio.CancelledError:
-                    return
-                except Exception as exc:
-                    log(f"background model probe failed: {exc!r}")
-                    return
-
-        task = asyncio.create_task(_refresh())
-        self._probe_task = task
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
-        task.add_done_callback(lambda _t: self._reschedule_pending_probe(cwd))
-
-    def _reschedule_pending_probe(self, cwd: str) -> None:
-        """处理“刷新任务刚好结束、pending 又进来”的竞态，避免新目标一直没人探测。"""
-        if not self._closed and self._probe_pending:
-            self._schedule_stale_probe({}, cwd)
+        schedule_stale_probe(self, targets, cwd)
 
     async def _run_probe_batch(
         self, targets: dict[str, Backend], cwd: str, *, notify_on_change: bool
     ) -> None:
-        old_sigs = {
-            name: _catalog_signature(self._store.cached_models(name, ttl=None))
-            for name in targets
-        }
-        results = await asyncio.gather(*(probe_models(backend, cwd) for backend in targets.values()))
-        if self._closed:
-            return
-        ready: list[str] = []
-        changed = False
-        for name, data in zip(targets, results, strict=False):
-            if data is not None:
-                self._store.cache_models(name, data)
-                self._probe_failed.pop(name, None)
-                ready.append(name)
-                if _catalog_signature(data) != old_sigs[name]:
-                    changed = True
-            else:
-                self._probe_failed[name] = time.monotonic()
-        log(f"probed model catalogs: {', '.join(ready) or 'none'}")
-        if notify_on_change and changed and not self._closed and self._client is not None:
-            for sess in list(self._sessions.values()):
-                with contextlib.suppress(Exception):
-                    await self._client.session_update(
-                        sess.vsid,
-                        ConfigOptionUpdate(config_options=self._synth_options(sess.vsid, sess.native_config_options)),
-                    )
+        await run_probe_batch(self, targets, cwd, notify_on_change=notify_on_change, probe_fn=probe_models)
 
     def _model_id(self, name: str) -> str:
-        data = self._store.cached_models(name, ttl=None) or {}
-        return str(data.get("option_id") or "model")
+        return model_id(self, name)
 
     def _is_model_config(self, config_id: str) -> bool:
-        return config_id == self._model_id(self._name) or config_id == "model"
+        return is_model_config(self, config_id)
 
     def _aggregate(self, vsid: str) -> SessionConfigOptionSelect | None:
-        # 展示聚合菜单时容忍缓存超过 TTL（永不因 10 分钟过期导致下拉菜单突然消失）
-        current_catalog = self._store.cached_models(self._name, ttl=None)
-        if current_catalog is None:
-            return None
-        options: list[SessionConfigSelectOption] = []
-        valid: set[str] = set()
-        for name in self._backends:
-            data = self._store.cached_models(name, ttl=None)
-            if not data:
-                continue
-            for item in data.get("options", []):
-                value = join_model(name, item["value"])
-                valid.add(value)
-                label = item.get("name") or item["value"]
-                options.append(SessionConfigSelectOption(value=value, name=f"{name} / {label}"))
-        if not options:
-            return None
-        current = None
-        chosen = self._store.model_choice(self._db_vsid(vsid), self._name)
-        if chosen:
-            current = join_model(self._name, chosen)
-        if current not in valid:
-            fallback = current_catalog.get("current")
-            candidate = join_model(self._name, fallback) if fallback else None
-            current = candidate if candidate in valid else options[0].value
-        return SessionConfigOptionSelect(
-            id=self._model_id(self._name),
-            name="Model",
-            category="model",
-            type="select",
-            current_value=current,
-            options=options,
-        )
+        return aggregate_model_option(self, vsid)
 
     def _synth_mode_option(self, sess: _Session | None, option: Any) -> Any:
-        if sess is None or not isinstance(option, SessionConfigOptionSelect):
-            return option
-        if option.options and not isinstance(option.options[0], SessionConfigSelectOption):
-            return option
-        mapped = _map_mode_options(option.options)
-        if not any(item.value == YOLO_MODE_ID for item in _flatten_select_options(mapped)):
-            mapped = [
-                *mapped,
-                SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description),
-            ]
-        native_current = (
-            sess.native_modes.current_mode_id
-            if sess.native_modes is not None
-            else option.current_value
-        )
-        current = YOLO_MODE_ID if sess.yolo else (_normalize_mode_value(native_current) or native_current)
-        valid = _select_option_values(mapped)
-        if current not in valid:
-            current = option.current_value
-        if current == option.current_value and mapped == list(option.options or []):
-            return option
-        return option.model_copy(update={"options": mapped, "current_value": current})
+        return synth_mode_option(sess, option)
 
     def _synth_options(self, vsid: str, native: Any) -> list[Any]:
-        sess = self._sessions.get(vsid)
-        options = list(native or [])
-        model = self._aggregate(vsid)
-        out: list[Any] = []
-        replaced = False
-        for option in options:
-            cat = getattr(option, "category", None)
-            if cat == "model" and model is not None:
-                if not replaced:
-                    out.append(model)
-                    replaced = True
-                continue
-            if cat == "mode":
-                out.append(self._synth_mode_option(sess, option))
-                continue
-            if cat == "thought_level":
-                # 按 ACP 标准 category 统一对外 ID，避免跨后端（如 effort <-> thought_level）切换时前端旧弹窗报错
-                if getattr(option, "id", None) != THOUGHT_LEVEL_ID and hasattr(option, "model_copy"):
-                    out.append(option.model_copy(update={"id": THOUGHT_LEVEL_ID}))
-                else:
-                    out.append(option)
-                continue
-            out.append(option)
-        if model is not None and not replaced:
-            out.insert(0, model)
-        return out
+        return synth_options(self, vsid, native)
 
     async def _apply_choice(self, canonical_vsid: str, bsid: str, *, sess: _Session | None = None) -> None:
-        choice = self._store.model_choice(canonical_vsid, self._name)
-        if not choice:
-            return
-        current_model = model_option(sess.native_config_options if sess is not None else None)
-        if current_model is not None and current_model.current_value == choice:
-            return
-        backend = self._require_backend()
-        with self._suppress(bsid):
-            try:
-                resp = await asyncio.wait_for(
-                    backend.client.set_config_option(
-                        config_id=self._model_id(self._name), session_id=bsid, value=choice
-                    ),
-                    timeout=self._request_timeout,
-                )
-                if sess is not None and getattr(resp, "config_options", None) is not None:
-                    sess.native_config_options = list(resp.config_options)
-            except TimeoutError as exc:
-                log(f"apply model choice timed out for {canonical_vsid}; stopping backend")
-                await self._stop_backend_locked()
-                raise BackendGone(f"set_config_option timeout {self._request_timeout:.0f}s") from exc
-            except Exception as exc:  # 模型不可用时退回后端默认，不阻塞重建
-                log(f"apply model choice failed for {canonical_vsid}: {exc!r}")
+        await apply_choice(self, canonical_vsid, bsid, sess=sess)
 
     async def _apply_thought_level(
         self,
@@ -2550,39 +1496,15 @@ class ProxyAgent:
         sess: _Session | None = None,
         native_options: list[Any] | None = None,
     ) -> list[Any] | None:
-        """重建或切换后端后按 (会话, 后端) 恢复已选思考深度，已一致或新后端不支持时跳过。"""
-        target_name = backend_name or self._name
-        saved = self._store.thought_level(canonical_vsid, target_name)
-        opts = (
-            native_options
-            if native_options is not None
-            else (sess.native_config_options if sess is not None else None)
+        return await apply_thought_level(
+            self,
+            canonical_vsid,
+            bsid,
+            backend=backend,
+            backend_name=backend_name,
+            sess=sess,
+            native_options=native_options,
         )
-        if not saved or not opts:
-            return native_options
-        native_tl = next((opt for opt in opts if getattr(opt, "category", None) == THOUGHT_LEVEL_ID), None)
-        if native_tl is None or getattr(native_tl, "current_value", None) == saved:
-            return native_options
-        valid_values = _select_option_values(getattr(native_tl, "options", None))
-        if valid_values and saved not in valid_values:
-            return native_options
-        target_backend = backend if backend is not None else self._require_backend()
-        with self._suppress(bsid):
-            try:
-                resp = await asyncio.wait_for(
-                    target_backend.client.set_config_option(
-                        config_id=str(native_tl.id), session_id=bsid, value=saved
-                    ),
-                    timeout=self._request_timeout,
-                )
-                if getattr(resp, "config_options", None) is not None:
-                    updated = list(resp.config_options)
-                    if sess is not None:
-                        sess.native_config_options = updated
-                    return updated
-            except Exception as exc:  # 思考深度恢复失败不阻塞会话重建
-                log(f"apply thought_level failed for {canonical_vsid}: {exc!r}")
-        return native_options
 
     async def _switch(self, vsid: str, target_name: str, raw_model: str) -> list[Any]:
         async with self._backend_lock:
@@ -2729,404 +1651,7 @@ class ProxyAgent:
                     await task
 
 
-def _iso_utc(ts: float) -> str:
-    return datetime.fromtimestamp(ts, tz=UTC).isoformat().replace("+00:00", "Z")
-
-
-def _extract_client_name(client_info: Any) -> str:
-    if client_info is None:
-        return ""
-    if isinstance(client_info, dict):
-        raw = client_info.get("name") or client_info.get("title") or ""
-    else:
-        raw = getattr(client_info, "name", None) or getattr(client_info, "title", None) or ""
-    return str(raw).strip()
-
-
-def _preview_text(text: str, limit: int = 120) -> str:
-    flat = " ".join(text.split())
-    return flat if len(flat) <= limit else flat[: limit - 1] + "…"
-
-
-def _mode_config_option(sess: _Session | None) -> Any | None:
-    if sess is None:
-        return None
-    for opt in sess.native_config_options or []:
-        if getattr(opt, "category", None) == "mode":
-            return opt
-    return None
-
-
-def _thought_level_option(sess: _Session | None) -> Any | None:
-    if sess is None:
-        return None
-    for opt in sess.native_config_options or []:
-        if getattr(opt, "category", None) == "thought_level":
-            return opt
-    return None
-
-
-def _flatten_select_options(options: Any) -> list[Any]:
-    out: list[Any] = []
-    for item in options or []:
-        value = getattr(item, "value", None)
-        if isinstance(value, str):
-            out.append(item)
-        sub = getattr(item, "options", None)
-        if sub:
-            out.extend(_flatten_select_options(sub))
-    return out
-
-
-def _select_option_values(options: Any) -> set[str]:
-    return {item.value for item in _flatten_select_options(options)}
-
-
 def _consume_task_result(task: asyncio.Task[Any]) -> None:
     """后台任务的结果已被别处等待或有意丢弃时，避免 asyncio 报 'exception was never retrieved'。"""
     with contextlib.suppress(BaseException):
         task.exception()
-
-
-def _normalize_mode_value(value: str | None) -> str | None:
-    """把任意后端原生 yolo id 归一成对外稳定别名 `yolo`（其余模式原样返回）。"""
-    if value is None:
-        return None
-    return YOLO_MODE_ID if value.lower() in _NATIVE_YOLO_IDS else value
-
-
-def _map_mode_options(options: Any) -> list[Any]:
-    """config option 里把原生 yolo 值替换成 `yolo`，嵌套 select 递归处理。"""
-    out: list[Any] = []
-    for item in options or []:
-        value = getattr(item, "value", None)
-        if isinstance(value, str) and value.lower() in _NATIVE_YOLO_IDS:
-            out.append(
-                SessionConfigSelectOption(value=YOLO_MODE_ID, name=YOLO_MODE.name, description=YOLO_MODE.description)
-            )
-            continue
-        sub = getattr(item, "options", None)
-        if sub and hasattr(item, "model_copy"):
-            out.append(item.model_copy(update={"options": _map_mode_options(sub)}))
-            continue
-        out.append(item)
-    return out
-
-
-def _has_native_yolo(modes: SessionModeState | None) -> bool:
-    if modes is None:
-        return False
-    return any(m.id.lower() in _NATIVE_YOLO_IDS for m in modes.available_modes)
-
-
-def _has_native_yolo_options(options: Any) -> bool:
-    for item in options or []:
-        value = getattr(item, "value", None)
-        if isinstance(value, str) and value.lower() in _NATIVE_YOLO_IDS:
-            return True
-        sub = getattr(item, "options", None)
-        if sub and _has_native_yolo_options(sub):
-            return True
-    return False
-
-
-def _has_native_yolo_session(sess: _Session) -> bool:
-    if _has_native_yolo(sess.native_modes):
-        return True
-    opt = _mode_config_option(sess)
-    return bool(opt is not None and _has_native_yolo_options(getattr(opt, "options", None)))
-
-
-def _find_native_yolo_id(sess: _Session) -> str | None:
-    if sess.native_modes is not None:
-        for m in sess.native_modes.available_modes:
-            if m.id.lower() in _NATIVE_YOLO_IDS:
-                return m.id
-    opt = _mode_config_option(sess)
-    if opt is not None:
-        for val in _select_option_values(getattr(opt, "options", None)):
-            if val.lower() in _NATIVE_YOLO_IDS:
-                return val
-    return None
-
-
-def _pick_non_plan_mode(modes: SessionModeState) -> str | None:
-    ids = [m.id for m in modes.available_modes if m.id.lower() != "plan"]
-    for preferred in ("default", "accept-edits"):
-        for mid in ids:
-            if mid.lower() == preferred:
-                return mid
-    return ids[0] if ids else None
-
-
-def _pick_allow_option(options: Any) -> Any:
-    """优先选 allow_once（避免污染后端全局白名单），无则退而选 allow_always。"""
-    items = list(options or [])
-    for opt in items:
-        if getattr(opt, "kind", None) == "allow_once":
-            return opt
-    for opt in items:
-        if getattr(opt, "kind", None) == "allow_always":
-            return opt
-    return None
-
-
-def _synth_commands(commands: list[AvailableCommand] | None) -> list[AvailableCommand]:
-    owned = {c.name for c in ACPW_COMMANDS}
-    rest = [c for c in (commands or []) if c.name not in owned]
-    return [*ACPW_COMMANDS, *rest]
-
-
-def _parse_acpw_command(text: str) -> tuple[str, str] | None:
-    """只看首行，既能穿透客户端追加在尾部的上下文后缀，又保留参数文本给后续匹配判断。"""
-    stripped = text.lstrip()
-    if not stripped:
-        return None
-    first_line = stripped.splitlines()[0].strip()
-    m = _ACPW_CMD_RE.match(first_line)
-    if not m:
-        return None
-    return m.group(1).lower(), (m.group(2) or "").strip()
-
-
-def _prompt_text(blocks: list[Any]) -> str:
-    """提取用户消息落库文本，为图片/音频/资源等非文本块保留简短占位符。"""
-    parts: list[str] = []
-    for block in blocks:
-        kind = getattr(block, "type", None)
-        if kind == "text":
-            text = getattr(block, "text", "") or ""
-            if text:
-                parts.append(text)
-            continue
-        if kind == "image":
-            tag = "[image]"
-        elif kind == "audio":
-            tag = "[audio]"
-        elif kind == "resource_link":
-            ref = getattr(block, "name", None) or getattr(block, "uri", None)
-            tag = f"[resource: {ref}]" if ref else "[resource]"
-        elif kind == "resource":
-            res = getattr(block, "resource", None)
-            uri = getattr(res, "uri", None) if res is not None else None
-            tag = f"[resource: {uri}]" if uri else "[resource]"
-        elif kind:
-            tag = f"[{kind}]"
-        else:
-            continue
-        if parts and not parts[-1].endswith(("\n", " ")):
-            parts.append("\n")
-        parts.append(tag)
-    return "".join(parts)
-
-
-def _system_prompt_mode(
-    init_resp: InitializeResponse | None,
-) -> Literal["standard", "antigravity_meta", "none", "unknown"]:
-    if init_resp is None:
-        return "unknown"
-    caps = init_resp.agent_capabilities
-    if caps is None:
-        return "none"
-    session_caps = caps.session_capabilities
-    if session_caps is not None and session_caps.system_prompt is not None:
-        return "standard"
-    meta = caps.field_meta
-    if isinstance(meta, dict):
-        ag = meta.get("antigravity")
-        if isinstance(ag, dict):
-            sp = ag.get("systemPrompt")
-            if isinstance(sp, dict) and sp.get("append"):
-                return "antigravity_meta"
-    return "none"
-
-
-def _extract_system_prompt_text(sp: Any) -> str:
-    if sp is None:
-        return ""
-    if isinstance(sp, str):
-        return sp.strip()
-    if isinstance(sp, SystemPrompt):
-        return "\n".join(t for b in sp.content if (t := _block_text(b))).strip()
-    if isinstance(sp, dict):
-        content = sp.get("content")
-        if isinstance(content, list):
-            parts = []
-            for item in content:
-                if isinstance(item, dict) and item.get("text"):
-                    parts.append(str(item["text"]))
-                elif hasattr(item, "text") and getattr(item, "text", None):
-                    parts.append(str(item.text))
-            return "\n".join(parts).strip()
-        if isinstance(content, str):
-            return content.strip()
-        if isinstance(sp.get("append"), str):
-            return sp["append"].strip()
-    return ""
-
-
-def _join_nonempty(*parts: str | None) -> str | None:
-    cleaned = [p.strip() for p in parts if p and p.strip()]
-    return "\n\n".join(cleaned) if cleaned else None
-
-
-def _merge_system_prompt(user_sp: Any, extra_append: str | None) -> tuple[Any, str | None]:
-    user_text = _extract_system_prompt_text(user_sp)
-    append_text = _join_nonempty(user_text, extra_append)
-    if not extra_append:
-        return user_sp, append_text
-    if user_sp is None:
-        return SystemPrompt(mode="append", content=[TextContentBlock(text=extra_append)]), append_text
-    if isinstance(user_sp, SystemPrompt):
-        merged = user_sp.model_copy(update={"content": [*user_sp.content, TextContentBlock(text=extra_append)]})
-        return merged, append_text
-    if isinstance(user_sp, str):
-        return append_text, append_text
-    if isinstance(user_sp, dict):
-        content = user_sp.get("content")
-        if isinstance(content, list):
-            return {**user_sp, "content": [*content, {"type": "text", "text": extra_append}]}, append_text
-    return SystemPrompt(mode="append", content=[TextContentBlock(text=append_text or extra_append)]), append_text
-
-
-def _prepend_system_prompt(user_sp: Any, prefix: str | None) -> Any:
-    """把客户端追加的指令（`--append-system-prompt-file`）拼在会话 system_prompt 之前，顺序固定。"""
-    if not prefix:
-        return user_sp
-    if user_sp is None:
-        return SystemPrompt(mode="append", content=[TextContentBlock(text=prefix)])
-    if isinstance(user_sp, SystemPrompt):
-        return user_sp.model_copy(update={"content": [TextContentBlock(text=prefix), *user_sp.content]})
-    if isinstance(user_sp, str):
-        return f"{prefix}\n\n{user_sp}" if user_sp.strip() else prefix
-    if isinstance(user_sp, dict):
-        content = user_sp.get("content")
-        if isinstance(content, list):
-            return {**user_sp, "content": [{"type": "text", "text": prefix}, *content]}
-    text = _extract_system_prompt_text(user_sp)
-    return f"{prefix}\n\n{text}" if text and text.strip() else prefix
-
-
-def _block_text(block: Any) -> str:
-    return getattr(block, "text", "") or ""
-
-
-def _coalesce(rows: list[tuple[str, str]]) -> list[tuple[str, str]]:
-    merged: list[tuple[str, str]] = []
-    for role, text in rows:
-        if merged and merged[-1][0] == role:
-            merged[-1] = (role, merged[-1][1] + text)
-        else:
-            merged.append((role, text))
-    return merged
-
-
-def _transcript(rows: list[tuple[str, str]]) -> str:
-    return "\n".join(f"{'用户' if role == 'user' else '助手'}: {text}" for role, text in rows)
-
-
-def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
-    """按 UTF-8 字节上限从尾部保留完整字符，避免多字节字符被腰斩。"""
-    if max_bytes <= 0:
-        return ""
-    raw = text.encode("utf-8")
-    if len(raw) <= max_bytes:
-        return text
-    sliced = raw[-max_bytes:]
-    idx = 0
-    while idx < len(sliced) and 0x80 <= sliced[idx] < 0xC0:
-        idx += 1
-    return sliced[idx:].decode("utf-8")
-
-
-def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int, max_bytes: int | None = None) -> str:
-    full = _transcript(rows)
-    over_chars = max_chars > 0 and len(full) > max_chars
-    over_bytes = max_bytes is not None and max_bytes > 0 and len(full.encode("utf-8")) > max_bytes
-    if not over_chars and not over_bytes:
-        return full
-    marker = "...[更早的对话已截断]...\n"
-    marker_bytes = len(marker.encode("utf-8"))
-    if max_bytes is not None and max_bytes > 0 and max_bytes <= marker_bytes:
-        return _tail_utf8_bytes(marker.rstrip(), max_bytes)
-    if max_chars > 0 and max_chars <= len(marker):
-        return marker.rstrip()[:max_chars]
-    tail = full
-    if max_chars > 0:
-        keep = max_chars - len(marker)
-        if len(tail) > keep:
-            tail = tail[-keep:]
-    if max_bytes is not None and max_bytes > 0:
-        keep_bytes = max_bytes - marker_bytes
-        tail = _tail_utf8_bytes(tail, keep_bytes)
-    return marker + tail if tail else marker.rstrip()
-
-
-def _catalog_signature(data: dict[str, Any] | None) -> tuple[Any, Any] | None:
-    if data is None:
-        return None
-    return (data.get("option_id"), data.get("options"))
-
-
-def _format_interrupt_notice(reason: str) -> str:
-    detail = reason.strip()
-    if detail.startswith("backend silent for "):
-        duration = detail.removeprefix("backend silent for ")
-        return (
-            f"\n\n后端已静默超过 {duration}，ACPW 看门狗已主动中断并重置后端"
-            "（常见原因：上游模型响应卡死，或长命令输出被缓冲无进展；可通过 ACPW_STALL_TIMEOUT 调大阈值）。"
-            "文件改动已保留，重新发送即可。"
-        )
-    if "timeout" in detail.lower():
-        return f"\n\n后端请求超时（{detail}），本轮已取消。文件改动已保留，重新发送即可。"
-    suffix = f"（{detail}，可能是进程退出、断连或额度耗尽）" if detail else "（可能是额度耗尽或进程退出）"
-    return f"\n\n后端已中断{suffix}，本轮已取消。文件改动已保留，重新发送即可。"
-
-
-def _canonicalize_value(val: Any) -> Any:
-    if hasattr(val, "model_dump"):
-        return val.model_dump(mode="json", exclude_none=True)
-    if isinstance(val, dict):
-        return {str(k): _canonicalize_value(v) for k, v in val.items() if v is not None}
-    if isinstance(val, (list, tuple)):
-        return [_canonicalize_value(item) for item in val]
-    return val
-
-
-def _mcp_server_map(servers: Any) -> dict[str, Any]:
-    if not servers or not isinstance(servers, (list, tuple)):
-        return {}
-    result: dict[str, Any] = {}
-    for idx, item in enumerate(servers):
-        dumped = _canonicalize_value(item)
-        name = dumped.get("name") if isinstance(dumped, dict) else None
-        key = str(name) if name else f"#{idx}"
-        result[key] = dumped
-    return result
-
-
-def _mcp_server_names(servers: Any) -> list[str]:
-    return sorted(_mcp_server_map(servers).keys())
-
-
-def _format_session_usage(sess: _Session) -> list[str]:
-    lines: list[str] = []
-    if sess.last_usage is not None:
-        used = sess.last_usage.used
-        size = sess.last_usage.size
-        pct = f" ({used / size * 100:.1f}%)" if size > 0 else ""
-        ctx = f"`{used:,} / {size:,}` tokens{pct}" if size > 0 else f"`{used:,}` tokens"
-        if sess.last_usage.cost is not None:
-            ctx += f" · 费用 `{sess.last_usage.cost.amount:g} {sess.last_usage.cost.currency}`"
-        lines.append(f"- **当前会话上下文**: {ctx}")
-    if sess.last_prompt_usage is not None:
-        u = sess.last_prompt_usage
-        details = [f"输入 `{u.input_tokens:,}`", f"输出 `{u.output_tokens:,}`"]
-        if u.thought_tokens:
-            details.append(f"思考 `{u.thought_tokens:,}`")
-        if u.cached_read_tokens:
-            details.append(f"缓存读取 `{u.cached_read_tokens:,}`")
-        lines.append(f"- **最近一轮 Token**: 总计 `{u.total_tokens:,}`（{' / '.join(details)}）")
-    if not lines:
-        lines.append("- **当前会话上下文**: 后端尚未上报")
-    return lines
