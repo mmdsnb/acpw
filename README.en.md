@@ -91,7 +91,7 @@ Integration notes:
 | Command | Action |
 |---|---|
 | `/acpw:status` | Show session ID, title, backend, model, mode, and cwd |
-| `/acpw:model [index\|backend\|keyword]` | List models, switch model, or hot-swap backend |
+| `/acpw:model [index\|backend\|keyword]` | List models (frequently used models ranked first across backends with time decay), switch model, or hot-swap backend |
 | `/acpw:mode [index\|mode\|yolo]` | List or switch modes (`/acpw:mode yolo` enables auto-approve) |
 | `/acpw:rename <new title>` | Rename the current session and sync the title to the client |
 | `/acpw:retry` | Roll back the last turn in context and resend the last user message |

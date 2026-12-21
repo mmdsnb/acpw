@@ -6,7 +6,7 @@ import shlex
 import sys
 from pathlib import Path
 
-from acpw.check import check_command
+from acpw.check import CheckReport, check_command
 from acpw.cli_fmt import _ansi, _use_color
 from acpw.config import (
     Backend,
@@ -17,7 +17,7 @@ from acpw.config import (
     parse_env_item,
     save_backends,
 )
-from acpw.store import Store
+from acpw.store import Store, default_home
 from acpw.usage import UsageResult, run_usage_command
 
 
@@ -60,10 +60,22 @@ def _find_backend_by_name(backends: list[Backend], raw: str) -> Backend | None:
     return ci[0] if len(ci) == 1 else None
 
 
-def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> bool:
-    """对单个后端执行 ACP 探活并打印检查结果，返回是否可用。"""
-    env = build_backend_env(backend)
-    report = asyncio.run(check_command(backend.cmd, cwd=cwd, env=env))
+def _persist_check_cache(backend: Backend, report: CheckReport) -> None:
+    """check 探活成功时顺手把模型目录与握手能力写入 acpw.db，配完新后端客户端立即可见。"""
+    if not report.ok:
+        return
+    try:
+        db_path = default_home() / "acpw.db"
+        with Store(db_path) as store:
+            if report.model_catalog is not None:
+                store.cache_models(backend.name, report.model_catalog)
+            if report.init_data is not None:
+                store.cache_backend_init(backend.name, backend.cmd, report.init_data)
+    except Exception:
+        pass
+
+
+def _print_check_report(backend: Backend, report: CheckReport, *, indent: str = "") -> bool:
     if backend.proxy:
         print(f"{indent}✓ proxy: {backend.proxy}")
     if backend.env:
@@ -98,6 +110,14 @@ def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> boo
         print(f"{indent}  hint: the command started but never answered the ACP handshake; is it really an ACP agent?")
     print(f"{indent}verdict: not usable as an ACP backend")
     return False
+
+
+def _check_backend(backend: Backend, *, cwd: str = ".", indent: str = "") -> bool:
+    """对单个后端执行 ACP 探活并打印检查结果，返回是否可用。"""
+    env = build_backend_env(backend)
+    report = asyncio.run(check_command(backend.cmd, cwd=cwd, env=env))
+    _persist_check_cache(backend, report)
+    return _print_check_report(backend, report, indent=indent)
 
 
 def _backend_add_interactive(backends: list[Backend]) -> Backend | None:
@@ -221,6 +241,15 @@ def _backend_add_interactive(backends: list[Backend]) -> Backend | None:
         return None
 
 
+async def _check_many(backends: list[Backend], *, cwd: str) -> list[CheckReport]:
+    quiet = len(backends) > 1
+    return list(
+        await asyncio.gather(
+            *(check_command(b.cmd, cwd=cwd, env=build_backend_env(b), quiet_stderr=quiet) for b in backends)
+        )
+    )
+
+
 def _check(args: argparse.Namespace) -> int:
     backends = load_backends(config_path())
     if not backends:
@@ -234,13 +263,15 @@ def _check(args: argparse.Namespace) -> int:
         return 0 if _check_backend(target, cwd=args.cwd) else 1
 
     color = _use_color()
+    reports = asyncio.run(_check_many(backends, cwd=args.cwd))
     all_ok = True
-    for idx, backend in enumerate(backends):
+    for idx, (backend, report) in enumerate(zip(backends, reports, strict=True)):
         if idx > 0:
             print()
         header_cmd = _ansi(f"({shlex.join(backend.cmd)})", "2", color)
         print(f"{_ansi('●', '36', color)} {_ansi(backend.name, '1;36', color)}  {header_cmd}")
-        if not _check_backend(backend, cwd=args.cwd, indent="  "):
+        _persist_check_cache(backend, report)
+        if not _print_check_report(backend, report, indent="  "):
             all_ok = False
     return 0 if all_ok else 1
 

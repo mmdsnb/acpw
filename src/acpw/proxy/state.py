@@ -49,6 +49,7 @@ class _ModelEntry:
     raw_model: str
     full_value: str
     label: str
+    frequent: bool = False
 
 
 @dataclass(frozen=True)

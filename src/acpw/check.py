@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import os
+import subprocess
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from acp import PROTOCOL_VERSION, spawn_agent_process
 from acp.interfaces import Client
@@ -28,10 +29,16 @@ class CheckReport:
     can_close: bool = False
     error: str | None = None
     kind: str = "ok"  # ok | not_found | timeout | protocol | other
+    model_catalog: dict[str, Any] | None = None
+    init_data: dict[str, Any] | None = None
 
 
 async def check_command(
-    cmd: list[str], cwd: str = ".", *, env: dict[str, str] | None = None
+    cmd: list[str],
+    cwd: str = ".",
+    *,
+    env: dict[str, str] | None = None,
+    quiet_stderr: bool = False,
 ) -> CheckReport:
     """握手 + 新建会话 + 模型目录探测，不发 prompt，不耗后端额度。"""
     report = CheckReport(cmd=cmd)
@@ -43,7 +50,7 @@ async def check_command(
             lambda _c: cast(Client, client),
             *cmd,
             env=env if env is not None else dict(os.environ),
-            transport_kwargs={"stderr": None},
+            transport_kwargs={"stderr": subprocess.DEVNULL if quiet_stderr else None},
         ) as (conn, _proc):
             init = await conn.initialize(
                 PROTOCOL_VERSION,
@@ -51,11 +58,13 @@ async def check_command(
                 Implementation(name="acpw-check", version=__version__),
             )
             report.protocol_version = init.protocol_version
+            report.init_data = init.model_dump(mode="json", by_alias=True, exclude_none=True)
             info = init.agent_info
             report.agent = f"{info.name} {info.version}".strip() if info else None
             session = await conn.new_session(cwd=cwd)
             report.session_id = session.session_id
             data = dump_model(model_option(session.config_options))
+            report.model_catalog = data
             report.has_model_option = data is not None
             report.model_count = len(data["options"]) if data else 0
             report.can_delete, report.can_close = await release_session(conn, session.session_id)

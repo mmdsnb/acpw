@@ -215,6 +215,8 @@ class ProxyAgent:
         self._handoff_max_bytes = int(os.environ.get("ACPW_HANDOFF_MAX_BYTES", "160000"))
         self._load_max_turns = int(os.environ.get("ACPW_LOAD_MAX_TURNS", "10"))
         self._probe_failed: dict[str, float] = {}
+        self._probe_errors: dict[str, str] = {}
+        self._probe_owner = f"{os.getpid()}:{uuid.uuid4().hex[:8]}"
         self._probe_task: asyncio.Task[None] | None = None
         self._probe_pending: dict[str, Backend] = {}
         self._spawn_task: asyncio.Task[Any] | None = None
@@ -270,11 +272,43 @@ class ProxyAgent:
             agent_info=Implementation(name="acpw", title="ACPW", version=__version__),
         )
 
+    def _cache_init_response(
+        self, backend_name: str, cmd: Sequence[str], init_resp: InitializeResponse | None
+    ) -> None:
+        if init_resp is None:
+            return
+        with contextlib.suppress(Exception):
+            self._store.cache_backend_init(
+                backend_name,
+                cmd,
+                init_resp.model_dump(mode="json", by_alias=True, exclude_none=True),
+            )
+
+    def _cached_init_response(self, backend_name: str, cmd: Sequence[str]) -> InitializeResponse | None:
+        raw = self._store.cached_backend_init(backend_name, cmd=cmd)
+        if raw is None:
+            return None
+        try:
+            return InitializeResponse.model_validate(raw)
+        except Exception:
+            return None
+
+    async def _ensure_backend_started(self) -> None:
+        if self._backend is not None and self._backend.alive:
+            return
+        async with self._backend_lock:
+            if self._backend is None or not self._backend.alive:
+                await self._spawn_backend_locked()
+
     async def _init_backend_for_handshake(self) -> InitializeResponse | None:
-        """initialize 不能被后端冷启动拖住：给握手一个短预算，超时就先回乐观能力、后台继续拉起。"""
+        """initialize 优先命中已缓存能力（延迟到建/恢复会话时再按目标后端精准拉起），无缓存走短预算。"""
         existing = self._backend
         if existing is not None and existing.alive and existing.init_response is not None:
             return existing.init_response
+        cached = self._cached_init_response(self._name, self._cmd)
+        if cached is not None:
+            log(f"initialize: using cached capabilities for {self._name} (deferred backend spawn)")
+            return cached
         budget = float(os.environ.get("ACPW_INIT_BACKEND_BUDGET", "5"))
         spawn = self._spawn_task
         if spawn is None or spawn.done():
@@ -303,16 +337,19 @@ class ProxyAgent:
             return backend.init_response
 
     async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse | None:
+        await self._ensure_backend_started()
         return cast(
             AuthenticateResponse | None,
             await self._call(lambda: self._require_backend().client.authenticate(method_id, **kw)),
         )
 
     async def logout(self, **kw: Any) -> LogoutResponse:
+        await self._ensure_backend_started()
         resp = await self._call(lambda: self._require_backend().client.logout(**kw))
         return cast(LogoutResponse, resp) if resp is not None else LogoutResponse()
 
     async def auth_status(self, **kw: Any) -> AuthStatusResponse:
+        await self._ensure_backend_started()
         return cast(
             AuthStatusResponse,
             await self._call(lambda: self._require_backend().client.auth_status(**kw)),
@@ -629,6 +666,14 @@ class ProxyAgent:
         if resp.usage is not None:
             sess.last_prompt_usage = resp.usage
         self._store.record_turn(canonical, turn, resp.stop_reason)
+        chosen_model = model_option(sess.native_config_options)
+        active_model = (
+            chosen_model.current_value
+            if chosen_model is not None and chosen_model.current_value
+            else self._store.last_model(canonical, self._name)
+        )
+        if active_model:
+            self._store.record_model_usage(self._name, active_model)
         self._save_backend_session(sess, turn=turn)
         self._touch(session_id)
         return resp
@@ -1174,6 +1219,9 @@ class ProxyAgent:
                 -32001, f"后端 {self._name} 启动失败（{' '.join(self._cmd)}）: {exc}"
             ) from exc
         caps = init.agent_capabilities
+        self._cache_init_response(self._name, self._cmd, init)
+        self._probe_failed.pop(self._name, None)
+        self._probe_errors.pop(self._name, None)
         log(f"backend up: {' '.join(self._cmd)} (loadSession={bool(caps and caps.load_session)})")
 
     async def _stop_backend_locked(self) -> None:
@@ -1434,7 +1482,11 @@ class ProxyAgent:
                     parts.append("【压缩之后的对话】\n" + _truncate_transcript(tail, char_budget, byte_budget))
             return "\n\n".join(parts)
         history = _coalesce(self._store.history(vsid))
-        return _truncate_transcript(history, self._handoff_max_chars, max_bytes) if history else None
+        return (
+            _truncate_transcript(history, self._handoff_max_chars, max_bytes, keep_head=True)
+            if history
+            else None
+        )
 
     def _upgrade_client_caps(self, caps: Any) -> ClientCapabilities:
         """对后端声明 compaction 支持以拿到结构化压缩事件；非 unstable 传输剥离未路由的 unstable 能力。"""
@@ -1575,6 +1627,9 @@ class ProxyAgent:
                 self._store.set_model_choice(canonical, target_name, raw_model)
                 self._store.set_setting("last_backend", target_name)
                 self._touch(vsid, backend=target_name)
+                self._cache_init_response(target_name, target.cmd, new.init_response)
+                self._probe_failed.pop(target_name, None)
+                self._probe_errors.pop(target_name, None)
                 self._seed_catalog(target_name, native)
                 await self._reconcile_mode_after_create(sess, new, created.session_id, push_update=True)
             await self._push_commands(sess, self._pending_commands.pop(created.session_id, None))

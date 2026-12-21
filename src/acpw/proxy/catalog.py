@@ -11,7 +11,7 @@ from acp.schema import ConfigOptionUpdate, SessionConfigOptionSelect, SessionCon
 from acpw.config import Backend
 from acpw.errors import BackendGone
 from acpw.log import log
-from acpw.models import dump_model, join_model, model_option, split_model
+from acpw.models import dump_model, join_model, model_option, probe_backend_catalog, probe_models, split_model
 from acpw.proxy.backend import BackendProcess
 from acpw.proxy.handoff import _catalog_signature
 from acpw.proxy.modes import (
@@ -102,27 +102,57 @@ async def run_probe_batch(
     notify_on_change: bool,
     probe_fn: Callable[[Backend, str], Any],
 ) -> None:
+    leased: dict[str, Backend] = {}
+    for name, backend in targets.items():
+        if agent._store.acquire_probe_lease(name, owner=agent._probe_owner):
+            leased[name] = backend
+        else:
+            log(f"skipping model probe for {name}: lease held by another acpw process")
+    if not leased:
+        return
+
     old_sigs = {
         name: _catalog_signature(agent._store.cached_models(name, ttl=None))
-        for name in targets
+        for name in leased
     }
-    results = await asyncio.gather(*(probe_fn(backend, cwd) for backend in targets.values()))
+
+    async def _probe_one(
+        backend: Backend,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+        if probe_fn is probe_models:
+            return await probe_backend_catalog(backend, cwd)
+        try:
+            data = await probe_fn(backend, cwd)
+            return data, None, (None if data is not None else "探测失败")
+        except Exception as exc:
+            return None, None, (str(exc).strip() or exc.__class__.__name__)
+
+    try:
+        results = await asyncio.gather(*(_probe_one(backend) for backend in leased.values()))
+    finally:
+        for name in leased:
+            agent._store.release_probe_lease(name, owner=agent._probe_owner)
+
     if agent._closed:
         return
     ready: list[str] = []
     changed = False
-    for (name, probed_backend), data in zip(targets.items(), results, strict=False):
+    for (name, probed_backend), (data, init_data, err_msg) in zip(leased.items(), results, strict=False):
         # 探测期间配置可能已被 /acpw:reload 删除或替换：丢弃过期结果，避免覆盖新配置
         if agent._backends.get(name) != probed_backend:
             continue
+        if init_data is not None:
+            agent._store.cache_backend_init(name, probed_backend.cmd, init_data)
         if data is not None:
             agent._store.cache_models(name, data)
             agent._probe_failed.pop(name, None)
+            agent._probe_errors.pop(name, None)
             ready.append(name)
             if _catalog_signature(data) != old_sigs[name]:
                 changed = True
         else:
             agent._probe_failed[name] = time.monotonic()
+            agent._probe_errors[name] = err_msg or "探测失败"
     log(f"probed model catalogs: {', '.join(ready) or 'none'}")
     if notify_on_change and changed and not agent._closed and agent._client is not None:
         for sess in list(agent._sessions.values()):
@@ -147,19 +177,32 @@ def aggregate_model_option(agent: ProxyAgent, vsid: str) -> SessionConfigOptionS
     current_catalog = agent._store.cached_models(agent._name, ttl=None)
     if current_catalog is None:
         return None
-    options: list[SessionConfigSelectOption] = []
+    scores = agent._store.model_usage_scores()
+    ranked: list[tuple[int, float, float, int, SessionConfigSelectOption]] = []
     valid: set[str] = set()
+    seq = 0
     for name in agent._backends:
         data = agent._store.cached_models(name, ttl=None)
         if not data:
             continue
         for item in data.get("options", []):
-            value = join_model(name, item["value"])
+            raw_val = item["value"]
+            value = join_model(name, raw_val)
             valid.add(value)
-            label = item.get("name") or item["value"]
-            options.append(SessionConfigSelectOption(value=value, name=f"{name} / {label}"))
-    if not options:
+            label = item.get("name") or raw_val
+            opt = SessionConfigSelectOption(value=value, name=f"{name} / {label}")
+            usage = scores.get((name, raw_val))
+            if usage is not None and usage[0] > 0.0:
+                score, last_used_at = usage
+                ranked.append((0, -score, -last_used_at, seq, opt))
+            else:
+                ranked.append((1, 0.0, 0.0, seq, opt))
+            seq += 1
+    if not ranked:
         return None
+    # 跨后端按时间衰减使用分从高到低置顶；未用过的保持原后端与原始顺序
+    ranked.sort(key=lambda r: (r[0], r[1], r[2], r[3]))
+    options = [r[4] for r in ranked]
     current = None
     chosen = agent._store.model_choice(agent._db_vsid(vsid), agent._name)
     if chosen:
@@ -182,6 +225,7 @@ def model_entries(agent: ProxyAgent, vsid: str) -> tuple[list[_ModelEntry], str 
     agg = aggregate_model_option(agent, vsid)
     if agg is None:
         return [], None
+    scores = agent._store.model_usage_scores()
     entries: list[_ModelEntry] = []
     for idx, opt in enumerate(agg.options, start=1):
         backend_name, raw = split_model(opt.value)
@@ -193,6 +237,7 @@ def model_entries(agent: ProxyAgent, vsid: str) -> tuple[list[_ModelEntry], str 
                 raw_model=raw,
                 full_value=opt.value,
                 label=opt.name or opt.value,
+                frequent=(bname, raw) in scores,
             )
         )
     return entries, agg.current_value

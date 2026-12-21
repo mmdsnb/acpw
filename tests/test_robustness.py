@@ -2424,8 +2424,9 @@ def test_handoff_respects_utf8_byte_budget_and_preserves_user_prompt(
         assert HANDOFF_FOOTER in sent
         history_part, current_part = sent.split(HANDOFF_FOOTER, 1)
         assert current_part == user_msg
+        assert "第1轮中文需求" in history_part
+        assert "第10轮中文需求" not in history_part
         assert "第24轮回复" in history_part
-        assert "第1轮中文需求" not in history_part
 
         # 2) 压缩摘要 + 尾部对话同样遵守字节预算；且当用户消息本身接近上限时自动放弃注入以免超限
         agent._store.apply_compaction(vsid, "c1", status="completed", summary="阶段摘要：" + ("核心结论" * 40))
@@ -2840,3 +2841,381 @@ def test_reload_command_restarts_backend_reloads_config_and_hands_off(
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_model_usage_decay_backfill_and_purge_retention(tmp_path: Path) -> None:
+    """验证模型频次指数半衰期衰减、旧库回填与 purge 保留语义。"""
+    from acpw.store.db import MODEL_USAGE_HALF_LIFE_SECONDS
+
+    db_path = tmp_path / "acpw.db"
+    t0 = 1_700_000_000.0
+    hl = MODEL_USAGE_HALF_LIFE_SECONDS
+
+    with Store(db_path) as store:
+        # 14 天前用了 10 次 -> 当前时刻衰减为 5.0
+        for _ in range(10):
+            store.record_model_usage("b", "b2", now=t0 - hl)
+        # 当前时刻刚用 6 次 -> 6.0（应高于 14 天前的 10 次）
+        for _ in range(6):
+            store.record_model_usage("c", "c2", now=t0)
+        # 当前时刻刚用 1 次 -> 1.0（应低于 14 天前的 10 次）
+        store.record_model_usage("a", "a2", now=t0)
+
+        scores = store.model_usage_scores(now=t0)
+        assert scores[("c", "c2")][0] == pytest.approx(6.0)
+        assert scores[("b", "b2")][0] == pytest.approx(5.0)
+        assert scores[("a", "a2")][0] == pytest.approx(1.0)
+
+        # 时钟回拨不应放大分数
+        rewound = store.model_usage_scores(now=t0 - 3600.0)
+        assert rewound[("c", "c2")][0] == pytest.approx(6.0)
+
+        # 清理会话不清空全局模型偏好
+        vsid = store.claim_vsid(str(tmp_path))
+        store.set_model_choice(vsid, "c", "c2")
+        store.purge([vsid])
+        assert ("c", "c2") in store.model_usage_scores(now=t0)
+
+    # 模拟旧库升级（有历史 model_choices 但尚未执行过 backfill）：重开 Store 自动一次性回填
+    import sqlite3
+
+    raw = sqlite3.connect(db_path)
+    raw.execute("DELETE FROM model_usage")
+    raw.execute("DELETE FROM settings WHERE k = 'model_usage_backfilled'")
+    raw.execute("INSERT INTO sessions(vsid, cwd, created_at) VALUES('acpw-old-1', ?, ?)", (str(tmp_path), t0 - hl))
+    raw.execute("INSERT INTO sessions(vsid, cwd, created_at) VALUES('acpw-old-2', ?, ?)", (str(tmp_path), t0 - hl))
+    raw.execute("INSERT INTO sessions(vsid, cwd, created_at) VALUES('acpw-old-3', ?, ?)", (str(tmp_path), t0))
+    raw.execute("INSERT INTO model_choices(vsid, backend, value) VALUES('acpw-old-1', 'qoder', 'dfmodel')")
+    raw.execute("INSERT INTO model_choices(vsid, backend, value) VALUES('acpw-old-2', 'qoder', 'dfmodel')")
+    raw.execute("INSERT INTO model_choices(vsid, backend, value) VALUES('acpw-old-3', 'agy', 'gemini-helium')")
+    raw.commit()
+    raw.close()
+
+    with Store(db_path) as store:
+        scores = store.model_usage_scores(now=t0)
+        # qoder/dfmodel 2 条记录均在 14 天前 -> 2 * 0.5 = 1.0；agy/gemini-helium 1 条在当下 -> 1.0（last_used_at 更新）
+        assert scores[("qoder", "dfmodel")][0] == pytest.approx(1.0)
+        assert scores[("agy", "gemini-helium")][0] == pytest.approx(1.0)
+        assert scores[("agy", "gemini-helium")][1] > scores[("qoder", "dfmodel")][1]
+        assert store.get_setting("model_usage_backfilled") == "1"
+
+
+def test_aggregate_model_order_cross_backend_frecency_and_slash_list(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证模型聚合下拉框与 /acpw:model 均按跨后端时间衰减频次排序，且仅真实对话轮次记账。"""
+    from acpw.store.db import MODEL_USAGE_HALF_LIFE_SECONDS
+
+    class _FreqBackendClient(_StubBackendClient):
+        def __init__(self) -> None:
+            super().__init__(models=["a1", "a2"])
+            self.prompt_count = 0
+
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> PromptResponse:
+            self.prompt_count += 1
+            return PromptResponse(stop_reason="end_turn")
+
+    class _FreqProc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(load_session=True),
+            )
+            return self.init_response
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        store.cache_models(
+            "a",
+            {
+                "option_id": "model",
+                "current": "a1",
+                "options": [{"value": "a1", "name": "Alpha 1"}, {"value": "a2", "name": "Alpha 2"}],
+            },
+        )
+        store.cache_models(
+            "b",
+            {
+                "option_id": "model",
+                "current": "b1",
+                "options": [{"value": "b1", "name": "Beta 1"}, {"value": "b2", "name": "Beta 2"}],
+            },
+        )
+        store.cache_models(
+            "c",
+            {
+                "option_id": "model",
+                "current": "c1",
+                "options": [{"value": "c1", "name": "Gamma 1"}, {"value": "c2", "name": "Gamma 2"}],
+            },
+        )
+        bc = _FreqBackendClient()
+        monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda cmd, proxy: _FreqProc(bc))
+        backends = [Backend("a", ["a"]), Backend("b", ["b"]), Backend("c", ["c"])]
+        agent = ProxyAgent(backends, store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        resp = await agent.new_session(cwd=str(tmp_path))
+        vsid = resp.session_id
+
+        # 1. 无使用记录时保持原后端顺序
+        assert [o.value for o in resp.config_options[0].options] == [
+            "a/a1",
+            "a/a2",
+            "b/b1",
+            "b/b2",
+            "c/c1",
+            "c/c2",
+        ]
+
+        # 2. 本地斜杠命令不计入模型使用频次；真实 prompt 记入当前模型 a/a1
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:status")])
+        assert store.model_usage_scores() == {}
+        await agent.prompt(vsid, [TextContentBlock(text="hello")])
+        assert bc.prompt_count == 1
+        assert ("a", "a1") in store.model_usage_scores()
+
+        # 3. 构造跨后端带时间衰减的频次：
+        #    c/c2: 当前 4 次 (4.0)
+        #    b/b2: 28 天前 10 次 -> 10 * 0.25 = 2.5
+        #    a/a1: 刚才 1 次 + 再加 1 次 (2.0)
+        now = time.time()
+        for _ in range(4):
+            store.record_model_usage("c", "c2", now=now)
+        for _ in range(10):
+            store.record_model_usage("b", "b2", now=now - 2 * MODEL_USAGE_HALF_LIFE_SECONDS)
+        store.record_model_usage("a", "a1", now=now)
+
+        opts = agent._synth_options(vsid, agent._get_session(vsid).native_config_options)
+        agg = next(o for o in opts if getattr(o, "category", None) == "model")
+        assert [o.value for o in agg.options] == [
+            "c/c2",
+            "b/b2",
+            "a/a1",
+            "a/a2",
+            "b/b1",
+            "c/c1",
+        ]
+
+        # 4. /acpw:model 顶部显示「### 常用」（跨后端按序号 1..3），其余未用过的按后端分组且序号 4..6 连续
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:model")])
+        msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "### 常用" in msg
+        assert msg.index("`1` `c/c2`") < msg.index("`2` `b/b2`") < msg.index("`3` `a/a1`")
+        assert msg.index("`3` `a/a1`") < msg.index("`4` `a/a2`") < msg.index("`5` `b/b1`") < msg.index("`6` `c/c1`")
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_store_indexes_init_cache_and_probe_lease(tmp_path: Path) -> None:
+    """验证 messages 索引、后端能力缓存（含命令指纹失效）与跨进程探测租约互斥语义。"""
+    db_path = tmp_path / "acpw.db"
+    with Store(db_path) as st:
+        idx_names = {
+            row[0]
+            for row in st._db.execute("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='messages'")
+        }
+        assert {"idx_messages_vsid_id", "idx_messages_vsid_turn", "idx_messages_ts"} <= idx_names
+
+        # 能力缓存：命令一致命中，变更启动命令自动失效
+        st.cache_backend_init("agy", ["agy", "acp"], {"protocolVersion": 1})
+        assert st.cached_backend_init("agy", cmd=["agy", "acp"]) == {"protocolVersion": 1}
+        assert st.cached_backend_init("agy", cmd=["agy", "acp", "--v2"]) is None
+
+        # 跨进程探测租约：互斥、非 owner 不得释放、过期后可被新 owner 接管
+        t0 = 1_700_000_000.0
+        assert st.acquire_probe_lease("qoder", owner="p1", ttl=30.0, now=t0) is True
+        assert st.acquire_probe_lease("qoder", owner="p2", ttl=30.0, now=t0 + 10.0) is False
+        st.release_probe_lease("qoder", owner="p2")  # 非持锁者不可误删
+        assert st.acquire_probe_lease("qoder", owner="p2", ttl=30.0, now=t0 + 10.0) is False
+        assert st.acquire_probe_lease("qoder", owner="p2", ttl=30.0, now=t0 + 31.0) is True
+        st.release_probe_lease("qoder", owner="p2")
+        assert st.acquire_probe_lease("qoder", owner="p1", ttl=30.0, now=t0 + 32.0) is True
+
+
+def test_initialize_defers_spawn_with_cached_caps_and_avoids_wrong_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """缓存能力命中时 initialize 0ms 返回不抢拉后端，恢复老会话直接拉起正确后端且 auth 懒拉可用。"""
+    from acp.schema import AuthenticateResponse, McpCapabilities, PromptCapabilities
+
+    spawned: list[list[str]] = []
+
+    class _AuthStubClient(_StubBackendClient):
+        async def authenticate(self, method_id: str, **kw: Any) -> AuthenticateResponse:
+            return AuthenticateResponse()
+
+    class _TrackingProc(_StubBackendProc):
+        def __init__(self, cmd: list[str]) -> None:
+            spawned.append(list(cmd))
+            super().__init__(_AuthStubClient(models=["m1"]))
+
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(
+                    load_session=True,
+                    prompt_capabilities=PromptCapabilities(image=True),
+                    mcp_capabilities=McpCapabilities(http=True),
+                ),
+            )
+            return self.init_response
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        # 预先写入默认后端 a 的能力缓存，并记录老会话 acpw-1 上次使用的是后端 b
+        cached_init = InitializeResponse(
+            protocol_version=PROTOCOL_VERSION,
+            agent_capabilities=AgentCapabilities(
+                load_session=True,
+                prompt_capabilities=PromptCapabilities(image=True),
+                mcp_capabilities=McpCapabilities(http=True),
+            ),
+        )
+        store.cache_backend_init(
+            "a", ["cmd-a"], cached_init.model_dump(mode="json", by_alias=True, exclude_none=True)
+        )
+        store.set_setting("last_backend", "a")
+        store.add_session("acpw-1", str(tmp_path))
+        store.touch("acpw-1", "b", 12345)
+
+        monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda cmd, proxy: _TrackingProc(cmd))
+        monkeypatch.setattr("acpw.proxy.agent.probe_models", lambda backend, cwd: asyncio.sleep(0, result=None))
+
+        backends = [Backend("a", ["cmd-a"]), Backend("b", ["cmd-b"])]
+        agent = ProxyAgent(backends, store)
+        agent.on_connect(_StubClient())
+
+        # 1. initialize 命中缓存直接返回真实能力，不抢拉默认后端 cmd-a
+        init_resp = await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        assert spawned == []
+        assert init_resp.agent_capabilities is not None
+        assert init_resp.agent_capabilities.mcp_capabilities is not None
+        assert init_resp.agent_capabilities.mcp_capabilities.http is True
+        assert init_resp.agent_capabilities.prompt_capabilities is not None
+        assert init_resp.agent_capabilities.prompt_capabilities.image is True
+
+        # 2. 恢复老会话 acpw-1：直接拉起 cmd-b，全程未误拉 cmd-a
+        await agent.resume_session(cwd=str(tmp_path), session_id="acpw-1")
+        assert spawned == [["cmd-b"]]
+        await agent.shutdown()
+
+        # 3. 缓存命中懒拉状态下直接调用 authenticate() 会按需拉起后端而非报错
+        spawned.clear()
+        store2 = Store(tmp_path / "acpw.db")
+        agent2 = ProxyAgent(backends, store2, backend_name="a")
+        agent2.on_connect(_StubClient())
+        await agent2.initialize(protocol_version=PROTOCOL_VERSION)
+        assert spawned == []
+        await agent2.authenticate("oauth-personal")
+        assert spawned == [["cmd-a"]]
+        await agent2.shutdown()
+
+    asyncio.run(run())
+
+
+def test_probe_lease_dedup_and_probe_error_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证跨进程租约跳过重复探测，以及后台探测失败原因在 /acpw:status 与 /acpw:model 中可见。"""
+    probe_calls: list[str] = []
+
+    class _SimpleProc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(load_session=True),
+            )
+            return self.init_response
+
+    async def fake_probe(backend: Backend, cwd: str) -> dict[str, Any] | None:
+        probe_calls.append(backend.name)
+        if backend.name == "b":
+            raise RuntimeError("Authentication required")
+        return {"option_id": "model", "current": "c1", "options": [{"value": "c1", "name": "C1"}]}
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        monkeypatch.setattr(
+            "acpw.proxy.agent.BackendProcess",
+            lambda cmd, proxy: _SimpleProc(_StubBackendClient(models=["a1"])),
+        )
+        monkeypatch.setattr("acpw.proxy.agent.probe_models", fake_probe)
+
+        agent = ProxyAgent(
+            [Backend("a", ["a"]), Backend("b", ["b"]), Backend("c", ["c"])],
+            store,
+            backend_name="a",
+        )
+        client = _StubClient()
+        agent.on_connect(client)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+        if agent._probe_task is not None:
+            await agent._probe_task
+
+        # 另一进程已持有 c 的租约：只探测 b，跳过 c
+        assert store.acquire_probe_lease("c", owner="other-proc", ttl=30.0) is True
+        probe_calls.clear()
+        agent._probe_failed.clear()
+        agent._probe_errors.clear()
+        await agent._run_probe_batch(
+            {"b": Backend("b", ["b"]), "c": Backend("c", ["c"])},
+            str(tmp_path),
+            notify_on_change=False,
+        )
+        assert probe_calls == ["b"]
+        assert agent._probe_errors.get("b") == "Authentication required"
+
+        # /acpw:status 与 /acpw:model 均透出 b 的探测失败原因
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:status")])
+        status_msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "探测告警" in status_msg and "Authentication required" in status_msg
+
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:model")])
+        model_msg = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "模型目录探测失败" in model_msg and "Authentication required" in model_msg
+
+        # 释放租约并恢复后告警消失
+        store.release_probe_lease("c", owner="other-proc")
+        agent._probe_errors.pop("b", None)
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:status")])
+        status_clean = [u.content.text for _, u in client.updates if isinstance(u, AgentMessageChunk)][-1]
+        assert "探测告警" not in status_clean
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_handoff_truncation_keeps_head_and_tail_within_budget() -> None:
+    """验证无压缩超长历史截断保留开头目标与尾部对话，且严格满足字符/UTF-8字节预算。"""
+    from acpw.proxy.handoff import _truncate_transcript
+
+    rows = [
+        ("user", "【总目标】搭建高可用代理并严守协议边界"),
+        ("assistant", "收到，核心约束已记下。"),
+        *[(("user" if i % 2 == 0 else "assistant"), f"中间过程第{i}轮：" + ("详情" * 40)) for i in range(1, 30)],
+        ("user", "最新一轮提问：确认收尾状态"),
+        ("assistant", "最新一轮答复：全部通过"),
+    ]
+    # 未超预算原样保留
+    full = _truncate_transcript(rows, max_chars=200_000, max_bytes=300_000, keep_head=True)
+    assert "中间过程第10轮" in full and "中间对话已省略" not in full
+
+    # 超预算时同时保留开头目标与最新尾部，且严格遵守字符与字节上限
+    cut = _truncate_transcript(rows, max_chars=900, max_bytes=1200, keep_head=True)
+    assert "【总目标】" in cut
+    assert "...[中间对话已省略]..." in cut
+    assert "最新一轮答复：全部通过" in cut
+    assert len(cut) <= 900
+    assert len(cut.encode("utf-8")) <= 1200

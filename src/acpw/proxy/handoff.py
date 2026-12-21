@@ -163,6 +163,23 @@ def _transcript(rows: list[tuple[str, str]]) -> str:
     return "\n".join(f"{'用户' if role == 'user' else '助手'}: {text}" for role, text in rows)
 
 
+def _head_utf8_bytes(text: str, max_bytes: int) -> str:
+    """按 UTF-8 字节上限从头部保留完整字符，避免多字节字符被腰斩。"""
+    if max_bytes <= 0:
+        return ""
+    raw = text.encode("utf-8")
+    if len(raw) <= max_bytes:
+        return text
+    sliced = raw[:max_bytes]
+    # 去掉尾部可能残缺的 UTF-8 多字节序列（先跳过续字节，再确认首字节完整）
+    while sliced:
+        try:
+            return sliced.decode("utf-8")
+        except UnicodeDecodeError:
+            sliced = sliced[:-1]
+    return ""
+
+
 def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
     """按 UTF-8 字节上限从尾部保留完整字符，避免多字节字符被腰斩。"""
     if max_bytes <= 0:
@@ -177,12 +194,48 @@ def _tail_utf8_bytes(text: str, max_bytes: int) -> str:
     return sliced[idx:].decode("utf-8")
 
 
-def _truncate_transcript(rows: list[tuple[str, str]], max_chars: int, max_bytes: int | None = None) -> str:
+def _truncate_transcript(
+    rows: list[tuple[str, str]],
+    max_chars: int,
+    max_bytes: int | None = None,
+    *,
+    keep_head: bool = False,
+) -> str:
     full = _transcript(rows)
     over_chars = max_chars > 0 and len(full) > max_chars
     over_bytes = max_bytes is not None and max_bytes > 0 and len(full.encode("utf-8")) > max_bytes
     if not over_chars and not over_bytes:
         return full
+
+    if keep_head:
+        mid = "\n...[中间对话已省略]...\n"
+        mid_bytes = len(mid.encode("utf-8"))
+        avail_chars = (max_chars - len(mid)) if max_chars > 0 else None
+        avail_bytes = (max_bytes - mid_bytes) if (max_bytes is not None and max_bytes > 0) else None
+        if (avail_chars is None or avail_chars >= 256) and (avail_bytes is None or avail_bytes >= 256):
+            head = full
+            if avail_chars is not None:
+                head_chars = max(1, int(avail_chars * 0.15))
+                if len(head) > head_chars:
+                    head = head[:head_chars]
+            if avail_bytes is not None:
+                head_bytes = max(1, int(avail_bytes * 0.15))
+                head = _head_utf8_bytes(head, head_bytes)
+            nl = head.rfind("\n")
+            if nl >= len(head) // 2 and nl > 0:
+                head = head[:nl]
+            rest = full[len(head) :]
+            tail = rest
+            if avail_chars is not None:
+                tail_chars = max(0, avail_chars - len(head))
+                if len(tail) > tail_chars:
+                    tail = tail[-tail_chars:]
+            if avail_bytes is not None:
+                tail_bytes = max(0, avail_bytes - len(head.encode("utf-8")))
+                tail = _tail_utf8_bytes(tail, tail_bytes)
+            if head and tail:
+                return f"{head}{mid}{tail}"
+
     marker = "...[更早的对话已截断]...\n"
     marker_bytes = len(marker.encode("utf-8"))
     if max_bytes is not None and max_bytes > 0 and max_bytes <= marker_bytes:

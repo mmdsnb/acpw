@@ -114,21 +114,42 @@ def _parse_acpw_command(text: str) -> tuple[str, str] | None:
     return m.group(1).lower(), (m.group(2) or "").strip()
 
 
+def _format_probe_warnings(agent: ProxyAgent) -> str | None:
+    items = [
+        f"`{name}`（{err}）"
+        for name, err in agent._probe_errors.items()
+        if name in agent._backends and err
+    ]
+    if not items:
+        return None
+    return "、".join(items)
+
+
 def format_model_list(entries: list[_ModelEntry], current: str | None, *, header: str | None = None) -> str:
     lines: list[str] = []
     if header:
         lines.append(header)
     elif current:
         lines.append(f"当前模型: `{current}`")
+    frequent = [e for e in entries if e.frequent]
+    rest = [e for e in entries if not e.frequent]
+
+    def _append_entry(e: _ModelEntry) -> None:
+        suffix = f" — {e.label}" if e.label != e.full_value else ""
+        cur = " **(当前)**" if e.full_value == current else ""
+        lines.append(f"- `{e.index}` `{e.full_value}`{suffix}{cur}")
+
+    if frequent:
+        lines.append("\n### 常用\n")
+        for e in frequent:
+            _append_entry(e)
     grouped: dict[str, list[_ModelEntry]] = {}
-    for e in entries:
+    for e in rest:
         grouped.setdefault(e.backend, []).append(e)
     for bname, items in grouped.items():
         lines.append(f"\n### {bname}\n")
         for e in items:
-            suffix = f" — {e.label}" if e.label != e.full_value else ""
-            cur = " **(当前)**" if e.full_value == current else ""
-            lines.append(f"- `{e.index}` `{e.full_value}`{suffix}{cur}")
+            _append_entry(e)
     lines.append("\n切换用法: `/acpw:model <序号 | 后端名 | 后端/模型 | 关键词>`")
     return "\n".join(lines)
 
@@ -272,10 +293,17 @@ async def handle_model_command(agent: ProxyAgent, session_id: str, arg: str) -> 
     entries, current = agent._model_entries(session_id)
 
     if not arg:
+        warn = _format_probe_warnings(agent)
         if not entries:
-            await agent._notify(session_id, "当前没有可用的模型列表。")
+            msg = "当前没有可用的模型列表。"
+            if warn:
+                msg += f"\n\n⚠ 模型目录探测失败: {warn}"
+            await agent._notify(session_id, msg)
         else:
-            await agent._notify(session_id, format_model_list(entries, current))
+            msg = format_model_list(entries, current)
+            if warn:
+                msg += f"\n\n⚠ 模型目录探测失败: {warn}"
+            await agent._notify(session_id, msg)
         return True
     target, candidates = agent._resolve_model_target(session_id, arg, entries)
     if target is None and not candidates and is_token:
@@ -462,6 +490,9 @@ async def handle_status_command(agent: ProxyAgent, session_id: str, arg: str) ->
         f"- **轮次**: {turns_text}",
         f"- **目录**: `{sess.cwd}`",
     ]
+    warn = _format_probe_warnings(agent)
+    if warn:
+        lines.append(f"- **探测告警**: {warn}")
     await agent._notify(session_id, "\n".join(lines))
     return True
 
@@ -661,6 +692,10 @@ async def handle_reload_command(agent: ProxyAgent, session_id: str, arg: str) ->
             for name in list(agent._probe_failed):
                 if name not in agent._backends:
                     agent._probe_failed.pop(name, None)
+                    agent._probe_errors.pop(name, None)
+            for name in list(agent._probe_errors):
+                if name not in agent._backends:
+                    agent._probe_errors.pop(name, None)
             for name in list(agent._probe_pending):
                 if name not in agent._backends:
                     agent._probe_pending.pop(name, None)
@@ -702,6 +737,7 @@ async def handle_reload_command(agent: ProxyAgent, session_id: str, arg: str) ->
             )
 
     agent._probe_failed.clear()
+    agent._probe_errors.clear()
     others = {n: b for n, b in agent._backends.items() if n != agent._name}
     if others:
         agent._schedule_stale_probe(others, sess.cwd)

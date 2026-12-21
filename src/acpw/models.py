@@ -70,26 +70,44 @@ async def release_session(conn: Any, session_id: str) -> tuple[bool, bool]:
         return False, False
 
 
-async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any] | None:
-    """临时建一个会话拿 model 列表，随后释放（delete → close，均不支持时容忍残留）。"""
+async def probe_backend_catalog(
+    backend: Backend, cwd: str, timeout: float = 20.0
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
+    """临时建会话探测模型目录与握手能力，随后释放；返回 (model_data, init_data, error_reason)。"""
 
-    async def run() -> dict[str, Any] | None:
+    async def run() -> tuple[dict[str, Any] | None, dict[str, Any] | None, str | None]:
         async with spawn_agent_process(
             lambda _c: cast(Client, SilentClient()),
             *backend.cmd,
             env=build_backend_env(backend),
             transport_kwargs={"stderr": None},
         ) as (conn, _proc):
-            await conn.initialize(
+            init = await conn.initialize(
                 PROTOCOL_VERSION, ClientCapabilities(), Implementation(name="acpw-probe", version=__version__)
             )
+            init_data = init.model_dump(mode="json", by_alias=True, exclude_none=True)
             session = await conn.new_session(cwd=cwd)
             data = dump_model(model_option(session.config_options))
             await release_session(conn, session.session_id)
-            return data
+            return data, init_data, None
 
     try:
         return await asyncio.wait_for(run(), timeout=timeout)
+    except TimeoutError:
+        err = f"探测超时（{timeout:.0f}s）"
+        log(f"probe models failed for {backend.name}: timeout {timeout:.0f}s")
+        return None, None, err
+    except FileNotFoundError:
+        err = f"命令未找到: {backend.cmd[0]}"
+        log(f"probe models failed for {backend.name}: {err}")
+        return None, None, err
     except Exception as exc:
+        err = str(exc).strip() or exc.__class__.__name__
         log(f"probe models failed for {backend.name}: {exc!r}")
-        return None
+        return None, None, err
+
+
+async def probe_models(backend: Backend, cwd: str, timeout: float = 20.0) -> dict[str, Any] | None:
+    """临时建一个会话拿 model 列表，随后释放（delete → close，均不支持时容忍残留）。"""
+    data, _init, _err = await probe_backend_catalog(backend, cwd, timeout=timeout)
+    return data

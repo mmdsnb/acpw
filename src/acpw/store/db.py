@@ -9,6 +9,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+# 模型使用频次指数衰减半衰期（14 天）：兼顾长期常用与近期新换主力模型
+MODEL_USAGE_HALF_LIFE_SECONDS = 14.0 * 86400.0
+# 跨进程后台模型探测租约时长（秒），防止多 tab 同时缓存过期触发惊群探测
+PROBE_LEASE_TTL = 30.0
+
 
 @dataclass(frozen=True)
 class SessionEndpoint:
@@ -114,6 +119,14 @@ class Store:
                 value TEXT NOT NULL,
                 PRIMARY KEY (vsid, backend)
             );
+            CREATE TABLE IF NOT EXISTS model_usage(
+                backend TEXT NOT NULL,
+                value TEXT NOT NULL,
+                score REAL NOT NULL DEFAULT 0.0,
+                use_count INTEGER NOT NULL DEFAULT 0,
+                last_used_at REAL NOT NULL,
+                PRIMARY KEY (backend, value)
+            );
             CREATE TABLE IF NOT EXISTS thought_choices(
                 vsid TEXT NOT NULL,
                 backend TEXT NOT NULL,
@@ -143,6 +156,9 @@ class Store:
                 pid INTEGER NOT NULL,
                 ts REAL NOT NULL
             );
+            CREATE INDEX IF NOT EXISTS idx_messages_vsid_id ON messages(vsid, id);
+            CREATE INDEX IF NOT EXISTS idx_messages_vsid_turn ON messages(vsid, turn);
+            CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts);
             """
         )
         cols = {row[1] for row in self._db.execute("PRAGMA table_info(sessions)")}
@@ -150,7 +166,41 @@ class Store:
             self._db.execute("ALTER TABLE sessions ADD COLUMN title TEXT")
         if "mode" not in cols:
             self._db.execute("ALTER TABLE sessions ADD COLUMN mode TEXT")
+        self._backfill_model_usage()
         self._db.commit()
+
+    def _backfill_model_usage(self) -> None:
+        """首次升级到带 model_usage 的库时，从历史 model_choices 一次性回填初始频次。"""
+        done = self._db.execute("SELECT 1 FROM settings WHERE k = 'model_usage_backfilled'").fetchone()
+        if done is not None:
+            return
+        existing = self._db.execute("SELECT 1 FROM model_usage LIMIT 1").fetchone()
+        if existing is None:
+            now = time.time()
+            rows = self._db.execute(
+                """
+                SELECT mc.backend,
+                       mc.value,
+                       COUNT(*) AS cnt,
+                       MAX(COALESCE(a.ts, s.created_at, ?)) AS last_ts
+                FROM model_choices mc
+                LEFT JOIN sessions s ON s.vsid = mc.vsid
+                LEFT JOIN activity a ON a.vsid = mc.vsid
+                GROUP BY mc.backend, mc.value
+                """,
+                (now,),
+            ).fetchall()
+            if rows:
+                self._db.executemany(
+                    "INSERT OR IGNORE INTO model_usage(backend, value, score, use_count, last_used_at)"
+                    " VALUES(?,?,?,?,?)",
+                    [
+                        (str(backend), str(value), float(cnt), int(cnt), float(last_ts))
+                        for backend, value, cnt, last_ts in rows
+                        if backend and value
+                    ],
+                )
+        self._db.execute("INSERT OR REPLACE INTO settings(k, v) VALUES('model_usage_backfilled', '1')")
 
     def __enter__(self) -> Store:
         return self
@@ -756,6 +806,92 @@ class Store:
             return None
         return data
 
+    def cache_backend_init(self, backend: str, cmd: Sequence[str], data: dict[str, Any]) -> None:
+        """缓存后端 initialize 响应能力，附带启动命令指纹（命令变更时自动失效）。"""
+        payload = {"cmd": [str(x) for x in cmd], "data": data, "ts": time.time()}
+        self.set_setting(f"init:{backend}", json.dumps(payload, ensure_ascii=False))
+
+    def cached_backend_init(
+        self,
+        backend: str,
+        *,
+        cmd: Sequence[str] | None = None,
+        ttl: float | None = None,
+    ) -> dict[str, Any] | None:
+        raw = self.get_setting(f"init:{backend}")
+        if not raw:
+            return None
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+            return None
+        if cmd is not None and payload.get("cmd") != [str(x) for x in cmd]:
+            return None
+        if ttl is not None and time.time() - float(payload.get("ts", 0)) > ttl:
+            return None
+        return payload["data"]
+
+    def acquire_probe_lease(
+        self,
+        backend: str,
+        *,
+        owner: str,
+        ttl: float = PROBE_LEASE_TTL,
+        now: float | None = None,
+    ) -> bool:
+        """原子抢占某后端的探测租约；若已被其它进程持有且未过期则返回 False。"""
+        ts = time.time() if now is None else float(now)
+        key = f"probe_lease:{backend}"
+        try:
+            if self._db.in_transaction:
+                self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT v FROM settings WHERE k = ?", (key,)).fetchone()
+            if row is not None:
+                try:
+                    existing = json.loads(str(row[0]))
+                except ValueError:
+                    existing = None
+                if (
+                    isinstance(existing, dict)
+                    and existing.get("owner") != owner
+                    and float(existing.get("expires_at", 0)) > ts
+                ):
+                    self._db.commit()
+                    return False
+            self._db.execute(
+                "INSERT OR REPLACE INTO settings(k, v) VALUES(?,?)",
+                (key, json.dumps({"owner": owner, "expires_at": ts + max(1.0, ttl)})),
+            )
+            self._db.commit()
+            return True
+        except sqlite3.OperationalError:
+            if self._db.in_transaction:
+                self._db.rollback()
+            return False
+
+    def release_probe_lease(self, backend: str, *, owner: str) -> None:
+        """释放当前进程持有的探测租约，避免误删其它进程新抢占的租约。"""
+        key = f"probe_lease:{backend}"
+        try:
+            if self._db.in_transaction:
+                self._db.commit()
+            self._db.execute("BEGIN IMMEDIATE")
+            row = self._db.execute("SELECT v FROM settings WHERE k = ?", (key,)).fetchone()
+            if row is not None:
+                try:
+                    existing = json.loads(str(row[0]))
+                except ValueError:
+                    existing = None
+                if not isinstance(existing, dict) or existing.get("owner") == owner:
+                    self._db.execute("DELETE FROM settings WHERE k = ?", (key,))
+            self._db.commit()
+        except sqlite3.OperationalError:
+            if self._db.in_transaction:
+                self._db.rollback()
+
     def model_choice(self, vsid: str, backend: str) -> str | None:
         row = self._db.execute("SELECT value FROM model_choices WHERE vsid=? AND backend=?", (vsid, backend)).fetchone()
         return row[0] if row else None
@@ -774,6 +910,61 @@ class Store:
             "INSERT OR REPLACE INTO model_choices(vsid, backend, value) VALUES(?,?,?)", (vsid, backend, value)
         )
         self._db.commit()
+
+    def record_model_usage(
+        self,
+        backend: str,
+        value: str,
+        *,
+        now: float | None = None,
+        half_life: float = MODEL_USAGE_HALF_LIFE_SECONDS,
+    ) -> float:
+        """按指数半衰期累计模型使用分：S(t) = S(t_last) * 0.5^((t - t_last) / H) + 1。"""
+        if not backend or not value:
+            return 0.0
+        ts = time.time() if now is None else float(now)
+        hl = half_life if half_life > 0 else MODEL_USAGE_HALF_LIFE_SECONDS
+        row = self._db.execute(
+            "SELECT score, use_count, last_used_at FROM model_usage WHERE backend=? AND value=?",
+            (backend, value),
+        ).fetchone()
+        if row is not None:
+            old_score, old_count, old_ts = float(row[0]), int(row[1]), float(row[2])
+            elapsed = max(0.0, ts - old_ts)
+            new_score = old_score * (0.5 ** (elapsed / hl)) + 1.0
+            new_count = old_count + 1
+            new_ts = max(ts, old_ts)
+        else:
+            new_score = 1.0
+            new_count = 1
+            new_ts = ts
+        self._db.execute(
+            "INSERT OR REPLACE INTO model_usage(backend, value, score, use_count, last_used_at)"
+            " VALUES(?,?,?,?,?)",
+            (backend, value, new_score, new_count, new_ts),
+        )
+        self._db.commit()
+        return new_score
+
+    def model_usage_scores(
+        self,
+        *,
+        now: float | None = None,
+        half_life: float = MODEL_USAGE_HALF_LIFE_SECONDS,
+    ) -> dict[tuple[str, str], tuple[float, float]]:
+        """返回各 (backend, model) 在当前时刻的衰减分数与最近使用时间。"""
+        ts = time.time() if now is None else float(now)
+        hl = half_life if half_life > 0 else MODEL_USAGE_HALF_LIFE_SECONDS
+        scores: dict[tuple[str, str], tuple[float, float]] = {}
+        for backend, value, raw_score, last_used_at in self._db.execute(
+            "SELECT backend, value, score, last_used_at FROM model_usage"
+        ):
+            last_ts = float(last_used_at)
+            elapsed = max(0.0, ts - last_ts)
+            decayed = float(raw_score) * (0.5 ** (elapsed / hl))
+            if decayed > 0.0:
+                scores[(str(backend), str(value))] = (decayed, last_ts)
+        return scores
 
     def thought_level(self, vsid: str, backend: str) -> str | None:
         row = self._db.execute(

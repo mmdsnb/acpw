@@ -229,12 +229,16 @@ def test_check_configured_backends_single_and_all(
     assert cli.main(["backend", "add", "plain", "-c", non_acp_cmd]) == 0
     capsys.readouterr()
 
-    # 检查单个健康后端（含 --cwd 与大小写容错）
+    # 检查单个健康后端（含 --cwd 与大小写容错），同时验证 check 顺手写入模型与能力缓存
     assert cli.main(["check", "--cwd", str(tmp_path), "ECHO"]) == 0
     out_ok = capsys.readouterr().out
     assert "echo-agent" in out_ok
     assert "2 models" in out_ok
     assert "usable as an ACP backend" in out_ok
+    with Store(tmp_path / "data" / "acpw.db") as st:
+        cached = st.cached_models("echo", ttl=None)
+        assert cached is not None and len(cached["options"]) == 2
+        assert st.cached_backend_init("echo", cmd=shlex.split(good_cmd)) is not None
 
     # 检查单个缺失命令后端
     assert cli.main(["check", "broken"]) == 1
