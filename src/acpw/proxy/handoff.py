@@ -312,12 +312,18 @@ def _format_session_usage(sess: _Session) -> list[str]:
         lines.append(f"- **当前会话上下文**: {ctx}")
     if sess.last_prompt_usage is not None:
         u = sess.last_prompt_usage
-        details = [f"输入 `{u.input_tokens:,}`", f"输出 `{u.output_tokens:,}`"]
-        if u.thought_tokens:
-            details.append(f"思考 `{u.thought_tokens:,}`")
-        if u.cached_read_tokens:
-            details.append(f"缓存读取 `{u.cached_read_tokens:,}`")
-        lines.append(f"- **最近一轮 Token**: 总计 `{u.total_tokens:,}`（{' / '.join(details)}）")
+        inp = int(getattr(u, "input_tokens", 0) or 0)
+        out = int(getattr(u, "output_tokens", 0) or 0)
+        thought = int(getattr(u, "thought_tokens", None) or getattr(u, "reasoning_tokens", 0) or 0)
+        cached = int(getattr(u, "cached_read_tokens", None) or getattr(u, "cache_read_tokens", 0) or 0)
+        total_raw = getattr(u, "total_tokens", None)
+        total = int(total_raw) if total_raw is not None else (inp + out + thought)
+        details = [f"输入 `{inp:,}`", f"输出 `{out:,}`"]
+        if thought:
+            details.append(f"思考 `{thought:,}`")
+        if cached:
+            details.append(f"缓存读取 `{cached:,}`")
+        lines.append(f"- **最近一轮 Token**: 总计 `{total:,}`（{' / '.join(details)}）")
     if not lines:
         lines.append("- **当前会话上下文**: 后端尚未上报")
     return lines

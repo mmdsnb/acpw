@@ -121,11 +121,13 @@ from acpw.proxy.handoff import (
     _truncate_transcript,
 )
 from acpw.proxy.modes import (
+    _capture_native_default_mode,
     _find_native_yolo_id,
     _has_native_yolo_session,
     _mode_config_option,
-    _normalize_mode_value,
+    _normalize_mode_for_session,
     _pick_allow_option,
+    _resolve_native_mode_id,
     _select_option_values,
     _thought_level_option,
     enable_proxy_yolo,
@@ -289,6 +291,11 @@ class ProxyAgent:
         if raw is None:
             return None
         try:
+            import acp as _acp
+
+            wire_ctx = getattr(_acp, "WIRE_VALIDATION_CONTEXT", None)
+            if wire_ctx is not None:
+                return InitializeResponse.model_validate(raw, context=wire_ctx)
             return InitializeResponse.model_validate(raw)
         except Exception:
             return None
@@ -383,6 +390,7 @@ class ProxyAgent:
             self._save_backend_session(sess, turn=0)
             sess.native_modes = created.modes
             sess.native_config_options = list(created.config_options) if created.config_options is not None else None
+            _capture_native_default_mode(sess)
             self._touch(vsid)
             log(f"new_session {vsid} -> backend {created.session_id}")
             self._seed_catalog(self._name, created.config_options)
@@ -663,8 +671,11 @@ class ProxyAgent:
             sess.busy = False
 
         self._flush_assistant(sess)
-        if resp.usage is not None:
-            sess.last_prompt_usage = resp.usage
+        prompt_usage = getattr(resp, "token_usage", None)
+        if prompt_usage is None:
+            prompt_usage = getattr(resp, "usage", None)
+        if prompt_usage is not None:
+            sess.last_prompt_usage = prompt_usage
         self._store.record_turn(canonical, turn, resp.stop_reason)
         chosen_model = model_option(sess.native_config_options)
         active_model = (
@@ -698,7 +709,7 @@ class ProxyAgent:
         is_mode = self._is_mode_config(sess, config_id) and isinstance(value, str)
         store_mode: str | None = None
         if is_mode and isinstance(value, str):
-            requested = _normalize_mode_value(value)
+            requested = _normalize_mode_for_session(sess, value)
             assert requested is not None
             store_mode = requested
             if requested == YOLO_MODE_ID:
@@ -709,10 +720,17 @@ class ProxyAgent:
                         config_options=self._synth_options(session_id, sess.native_config_options)
                     )
                 value = native_yolo
+            else:
+                resolved_mode = _resolve_native_mode_id(sess, requested)
+                if resolved_mode is not None:
+                    value = resolved_mode
             sess.yolo = False
             self._store.set_mode(sess.canonical_vsid, store_mode)
+            mode_opt = _mode_config_option(sess)
+            if mode_opt is not None:
+                config_id = str(mode_opt.id)
             if (
-                _mode_config_option(sess) is None
+                mode_opt is None
                 and sess.native_modes is None
                 and store_mode == DEFAULT_FALLBACK_MODE.id
             ):
@@ -768,17 +786,35 @@ class ProxyAgent:
     async def set_session_mode(self, session_id: str, mode_id: str, **kw: Any) -> SetSessionModeResponse | None:
         await self._ensure_session(session_id)
         sess = self._get_session(session_id)
-        requested = _normalize_mode_value(mode_id) or mode_id
+        requested = _normalize_mode_for_session(sess, mode_id) or mode_id
         if requested == YOLO_MODE_ID:
             native_yolo = _find_native_yolo_id(sess)
             if native_yolo is None:
                 await self._enable_proxy_yolo(sess)
                 return SetSessionModeResponse()
             mode_id = native_yolo
+        else:
+            resolved_mode = _resolve_native_mode_id(sess, requested)
+            if resolved_mode is not None:
+                mode_id = resolved_mode
 
         sess.yolo = False
         self._store.set_mode(sess.canonical_vsid, requested)
-        # 后端未声明 modes 且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
+        mode_opt = _mode_config_option(sess)
+        # 后端未声明 modes 但通过 configOptions(category=mode) 暴露模式（如 opencode v2.6.7）：回译走 set_config_option
+        if sess.native_modes is None and mode_opt is not None:
+            backend = self._require_backend()
+            assert sess.bsid is not None
+            resp_opt = await self._call(
+                lambda: backend.client.set_config_option(
+                    config_id=str(mode_opt.id), session_id=sess.bsid, value=mode_id
+                )
+            )
+            sess.native_config_options = list(resp_opt.config_options) if resp_opt.config_options is not None else None
+            await self._notify_mode(session_id, requested)
+            await self._notify_mode_config(sess)
+            return SetSessionModeResponse()
+        # 后端未声明任何模式且用户切回默认模式时，由代理层本地切回，不向后端发不支持的请求
         if sess.native_modes is None and requested == DEFAULT_FALLBACK_MODE.id:
             await self._notify_mode(session_id, DEFAULT_FALLBACK_MODE.id)
             await self._notify_mode_config(sess)
@@ -924,6 +960,9 @@ class ProxyAgent:
                 self._update_native_mode_id(sess, update.current_mode_id)
                 if sess.yolo and not _has_native_yolo_session(sess):
                     return  # 代理层 YOLO 生效期间，不让后端的默认模式回推覆盖前端显示
+                norm_mode = _normalize_mode_for_session(sess, update.current_mode_id)
+                if norm_mode is not None and norm_mode != update.current_mode_id:
+                    update = update.model_copy(update={"current_mode_id": norm_mode})
 
         elif isinstance(update, UsageUpdate):
             if sess is not None and (update.used > 0 or update.size > 0):
@@ -1370,6 +1409,8 @@ class ProxyAgent:
                 sess.native_config_options = (
                     list(resumed.config_options) if resumed.config_options is not None else None
                 )
+                sess.default_native_mode_id = None
+                _capture_native_default_mode(sess)
                 sess.needs_rebuild = False
                 sess.pending_handoff = False
                 self._seed_catalog(self._name, resumed.config_options)
@@ -1387,6 +1428,8 @@ class ProxyAgent:
                 sess.native_config_options = (
                     list(created.config_options) if created.config_options is not None else None
                 )
+                sess.default_native_mode_id = None
+                _capture_native_default_mode(sess)
                 sess.needs_rebuild = False
                 sess.pending_handoff = True
                 self._seed_catalog(self._name, created.config_options)
@@ -1620,6 +1663,8 @@ class ProxyAgent:
                 self._save_backend_session(sess, turn=self._store.last_turn(canonical))
                 sess.native_modes = created.modes
                 sess.native_config_options = list(native)
+                sess.default_native_mode_id = None
+                _capture_native_default_mode(sess)
                 sess.needs_rebuild = False
                 sess.pending_handoff = True
                 sess.last_usage = None

@@ -15,9 +15,10 @@ from acpw.models import dump_model, join_model, model_option, probe_backend_cata
 from acpw.proxy.backend import BackendProcess
 from acpw.proxy.handoff import _catalog_signature
 from acpw.proxy.modes import (
+    _default_alias_native_id,
     _flatten_select_options,
     _map_mode_options,
-    _normalize_mode_value,
+    _normalize_mode_for_session,
     _select_option_values,
 )
 from acpw.proxy.state import (
@@ -303,7 +304,8 @@ def synth_mode_option(sess: _Session | None, option: Any) -> Any:
         return option
     if option.options and not isinstance(option.options[0], SessionConfigSelectOption):
         return option
-    mapped = _map_mode_options(option.options)
+    default_alias = _default_alias_native_id(sess)
+    mapped = _map_mode_options(option.options, default_alias=default_alias)
     if not any(item.value == YOLO_MODE_ID for item in _flatten_select_options(mapped)):
         mapped = [
             *mapped,
@@ -314,7 +316,7 @@ def synth_mode_option(sess: _Session | None, option: Any) -> Any:
         if sess.native_modes is not None
         else option.current_value
     )
-    current = YOLO_MODE_ID if sess.yolo else (_normalize_mode_value(native_current) or native_current)
+    current = YOLO_MODE_ID if sess.yolo else (_normalize_mode_for_session(sess, native_current) or native_current)
     valid = _select_option_values(mapped)
     if current not in valid:
         current = option.current_value

@@ -3219,3 +3219,184 @@ def test_handoff_truncation_keeps_head_and_tail_within_budget() -> None:
     assert "最新一轮答复：全部通过" in cut
     assert len(cut) <= 900
     assert len(cut.encode("utf-8")) <= 1200
+
+
+def test_default_mode_alias_for_config_only_backend_and_reasoning_effort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """验证无 default 模式的后端（如 opencode v2.6.7 build/plan）与 reasoning_effort（qoder 1.2.4）双向兼容。"""
+    mode_calls: list[tuple[str, str]] = []
+    thought_calls: list[tuple[str, str]] = []
+
+    class _OpenCodeV26Client(_StubBackendClient):
+        def __init__(self) -> None:
+            super().__init__(models=["m1"])
+            self.current_mode = "build"
+            self.current_effort = "high"
+
+        def _opts(self) -> list[Any]:
+            return [
+                SessionConfigOptionSelect(
+                    id="model",
+                    name="Model",
+                    category="model",
+                    type="select",
+                    current_value="m1",
+                    options=[SessionConfigSelectOption(value="m1", name="M1")],
+                ),
+                SessionConfigOptionSelect(
+                    id="mode",
+                    name="Session Mode",
+                    category="mode",
+                    type="select",
+                    current_value=self.current_mode,
+                    options=[
+                        SessionConfigSelectOption(value="build", name="Build", description="Default build agent"),
+                        SessionConfigSelectOption(value="plan", name="Plan", description="Read-only planning"),
+                    ],
+                ),
+                SessionConfigOptionSelect(
+                    id="reasoning_effort",
+                    name="Reasoning Effort",
+                    category="thought_level",
+                    type="select",
+                    current_value=self.current_effort,
+                    options=[
+                        SessionConfigSelectOption(value="low", name="Low"),
+                        SessionConfigSelectOption(value="medium", name="Medium"),
+                        SessionConfigSelectOption(value="high", name="High"),
+                    ],
+                ),
+            ]
+
+        async def new_session(self, *, cwd: str, mcp_servers: Any = None, **kw: Any) -> NewSessionResponse:
+            return NewSessionResponse(session_id="oc-1", modes=None, config_options=self._opts())
+
+        async def set_config_option(
+            self, *, config_id: str, session_id: str, value: str | bool
+        ) -> SetSessionConfigOptionResponse:
+            if config_id == "mode":
+                if value not in ("build", "plan"):
+                    raise RequestError(-32602, f"Invalid params: mode not found: {value}")
+                self.current_mode = str(value)
+                mode_calls.append((config_id, str(value)))
+            elif config_id == "reasoning_effort":
+                self.current_effort = str(value)
+                thought_calls.append((config_id, str(value)))
+            return SetSessionConfigOptionResponse(config_options=self._opts())
+
+    class _OpenCodeProc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(load_session=True),
+            )
+            return self.init_response
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        bc = _OpenCodeV26Client()
+        monkeypatch.setattr("acpw.proxy.agent.BackendProcess", lambda cmd, proxy: _OpenCodeProc(bc))
+        agent = ProxyAgent([Backend("oc", ["oc"])], store, backend_name="oc")
+        client = _StubClient()
+        agent.on_connect(client)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        # 1. 对外 mode 选项把原生 build 归一为 default，并补充 yolo；currentValue == "default"
+        mode_opt = next(o for o in created.config_options if getattr(o, "category", None) == "mode")
+        assert [o.value for o in mode_opt.options] == ["default", "plan", "yolo"]
+        assert mode_opt.current_value == "default"
+        assert mode_opt.options[0].name == "Build"
+
+        # 2. 切 plan -> 切 yolo（代理层先通过 set_config_option 退回 build 离开只读 plan）
+        await agent.set_config_option("mode", vsid, "plan")
+        assert mode_calls[-1] == ("mode", "plan")
+        yolo_resp = await agent.set_config_option("mode", vsid, "yolo")
+        assert mode_calls[-1] == ("mode", "build")
+        assert agent._get_session(vsid).yolo is True
+        yolo_opt = next(o for o in yolo_resp.config_options if getattr(o, "category", None) == "mode")
+        assert yolo_opt.current_value == "yolo"
+
+        # 3. Orca 切回 Ask（发 default）：回译为原生 build，不报 mode not found: default
+        ask_resp = await agent.set_config_option("mode", vsid, "default")
+        assert mode_calls[-1] == ("mode", "build")
+        assert agent._get_session(vsid).yolo is False
+        ask_opt = next(o for o in ask_resp.config_options if getattr(o, "category", None) == "mode")
+        assert ask_opt.current_value == "default"
+
+        # 4. set_session_mode("default") 在 modes=None 后端上也回译走 set_config_option("mode", "build")
+        mode_calls.clear()
+        await agent.set_session_mode(vsid, "default")
+        assert mode_calls == [("mode", "build")]
+
+        # 5. 后端主动推 CurrentModeUpdate("build") 时对外归一为 "default"
+        client.updates.clear()
+        await agent.forward_update("oc-1", CurrentModeUpdate(current_mode_id="build"))
+        mode_updates = [u for _, u in client.updates if isinstance(u, CurrentModeUpdate)]
+        assert mode_updates and mode_updates[-1].current_mode_id == "default"
+
+        # 6. reasoning_effort / thought_level 双向对齐
+        await agent.set_config_option("thought_level", vsid, "medium")
+        assert thought_calls[-1] == ("reasoning_effort", "medium")
+        await agent.set_config_option("reasoning_effort", vsid, "low")
+        assert thought_calls[-1] == ("reasoning_effort", "low")
+
+        await agent.shutdown()
+
+    asyncio.run(run())
+
+
+def test_sdk_v12_token_usage_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """验证 SDK 1.2.0 移除 PromptResponse.usage 改用 token_usage 时，prompt 与 /acpw:usage 均正常兼容。"""
+    from types import SimpleNamespace
+
+    class _V12PromptClient(_StubBackendClient):
+        async def prompt(self, session_id: str, prompt: list[Any], **kw: Any) -> Any:
+            # 构造仅含 token_usage、不含 usage 属性的响应（模拟 agent-client-protocol >= 1.2.0）
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                token_usage=SimpleNamespace(
+                    input_tokens=1200,
+                    output_tokens=300,
+                    reasoning_tokens=150,
+                    cache_read_tokens=800,
+                ),
+            )
+
+    class _V12Proc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(load_session=True),
+            )
+            return self.init_response
+
+    async def run() -> None:
+        store = Store(tmp_path / "acpw.db")
+        monkeypatch.setattr(
+            "acpw.proxy.agent.BackendProcess",
+            lambda cmd, proxy: _V12Proc(_V12PromptClient(models=["m1"])),
+        )
+        agent = ProxyAgent([Backend("a", ["a"])], store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        created = await agent.new_session(cwd=str(tmp_path))
+        vsid = created.session_id
+
+        resp = await agent.prompt(vsid, [TextContentBlock(text="hi")])
+        assert resp.stop_reason == "end_turn"
+        assert agent._get_session(vsid).last_prompt_usage is not None
+
+        client.updates.clear()
+        await agent.prompt(vsid, [TextContentBlock(text="/acpw:usage")])
+        msg = "".join(getattr(getattr(u, "content", None), "text", "") for _, u in client.updates)
+        assert "1,650" in msg and "1,200" in msg and "300" in msg and "150" in msg and "800" in msg
+
+        await agent.shutdown()
+
+    asyncio.run(run())

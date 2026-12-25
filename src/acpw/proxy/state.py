@@ -5,7 +5,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from acp.schema import SessionMode, Usage, UsageUpdate
+from acp.schema import SessionMode, UsageUpdate
 
 HANDOFF_HEADER = (
     "你正在接续一个被中断、重建或切换后端的会话。下面是此前的对话上下文，"
@@ -18,7 +18,8 @@ MODEL_PROBE_WAIT = 10.0
 # ACP 规范将 -32000 保留给 AuthRequired，代理自身状态/业务拒绝一律使用 -32001 避免客户端误判为鉴权过期
 PROXY_ERROR_CODE = -32001
 THOUGHT_LEVEL_ID = "thought_level"
-_THOUGHT_LEVEL_COMPAT_IDS = frozenset({THOUGHT_LEVEL_ID, "effort"})
+_THOUGHT_LEVEL_COMPAT_IDS = frozenset({THOUGHT_LEVEL_ID, "effort", "reasoning_effort"})
+_DEFAULT_MODE_PREFERRED = ("build", "code", "agent", "ask", "normal", "accept-edits", "acceptedits")
 
 # 对外稳定契约：无论后端原生 yolo 叫什么（bypassPermissions/yolo/…），客户端只看到 "yolo"
 YOLO_MODE_ID = "yolo"
@@ -76,6 +77,7 @@ class _Session:
     yolo: bool = False
     native_modes: Any = None
     native_config_options: list[Any] | None = None
+    default_native_mode_id: str | None = None
     additional_directories: list[str] | None = None
     mcp_servers: Any = None
     system_prompt: Any = None
@@ -86,7 +88,7 @@ class _Session:
     pending_break: bool = False
     last_sync_list: list[str] = field(default_factory=list)
     last_usage: UsageUpdate | None = None
-    last_prompt_usage: Usage | None = None
+    last_prompt_usage: Any = None
 
     def __post_init__(self) -> None:
         if not self.canonical_vsid:
