@@ -3400,3 +3400,51 @@ def test_sdk_v12_token_usage_compat(tmp_path: Path, monkeypatch: pytest.MonkeyPa
         await agent.shutdown()
 
     asyncio.run(run())
+
+
+def test_new_session_failure_does_not_leak_empty_vsid(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """后端 new_session 失败时不得在 store 或内存中残留空 vsid，且不浪费序列号。"""
+    should_fail = True
+
+    class _FlakyNewSessionClient(_StubBackendClient):
+        async def new_session(self, **kw: Any) -> NewSessionResponse:
+            if should_fail:
+                raise RuntimeError("fetch failed")
+            return await super().new_session(**kw)
+
+    class _FlakyProc(_StubBackendProc):
+        async def start(self, init_kwargs: dict[str, Any]) -> InitializeResponse:
+            self.init_response = InitializeResponse(
+                protocol_version=PROTOCOL_VERSION,
+                agent_capabilities=AgentCapabilities(load_session=True),
+            )
+            return self.init_response
+
+    async def run() -> None:
+        nonlocal should_fail
+        store = Store(tmp_path / "acpw.db")
+        monkeypatch.setattr(
+            "acpw.proxy.agent.BackendProcess",
+            lambda cmd, proxy: _FlakyProc(_FlakyNewSessionClient(models=["m1"])),
+        )
+        agent = ProxyAgent([Backend("a", ["a"])], store, backend_name="a")
+        client = _StubClient()
+        agent.on_connect(client)
+
+        await agent.initialize(protocol_version=PROTOCOL_VERSION)
+        with pytest.raises(RuntimeError, match="fetch failed"):
+            await agent.new_session(cwd=str(tmp_path))
+
+        assert agent._sessions == {}
+        assert store.session_exists("acpw-1") is False
+        assert store.list_sessions(str(tmp_path)) == ([], False)
+        assert store.get_setting("last_vsid_seq") is None
+
+        should_fail = False
+        created = await agent.new_session(cwd=str(tmp_path))
+        assert created.session_id == "acpw-1"
+        assert store.session_exists("acpw-1")
+
+        await agent.shutdown()
+
+    asyncio.run(run())

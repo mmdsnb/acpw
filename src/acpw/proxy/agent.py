@@ -375,17 +375,19 @@ class ProxyAgent:
             if self._backend is None or not self._backend.alive:
                 await self._spawn_backend_locked()
             backend = self._require_backend()
-            vsid = self._store.claim_vsid(cwd)
             sess = _Session(
-                vsid=vsid,
-                canonical_vsid=vsid,
+                vsid="",
+                canonical_vsid="",
                 cwd=cwd,
                 additional_directories=additional_directories,
                 mcp_servers=mcp_servers,
                 system_prompt=system_prompt,
             )
-            self._sessions[vsid] = sess
             created = await self._new_session(backend, sess)
+            vsid = self._store.claim_vsid(cwd)
+            sess.vsid = vsid
+            sess.canonical_vsid = vsid
+            self._sessions[vsid] = sess
             self._bind(sess, created.session_id)
             self._save_backend_session(sess, turn=0)
             sess.native_modes = created.modes
