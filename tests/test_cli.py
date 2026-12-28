@@ -271,6 +271,36 @@ def test_check_configured_backends_single_and_all(
         cli.main(["check", "ghost"])
 
 
+def test_check_timeout_reports_stage_after_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """握手已成功但 session/new 超时时，错误与提示应准确指向 session/new 而非握手。"""
+    import asyncio
+
+    from acpw import check as check_mod
+    from acpw.cli_backend import _print_check_report
+    from acpw.config import Backend
+
+    hang_cmd = [sys.executable, str(FIXTURES / "hang_agent.py")]
+    state = tmp_path / "hang_state"
+    state.write_text("1")
+    monkeypatch.setenv("HANG_SESSION_STATE", str(state))
+    monkeypatch.setattr(check_mod, "CHECK_TIMEOUT", 1.5)
+
+    report = asyncio.run(check_mod.check_command(hang_cmd, cwd=str(tmp_path), quiet_stderr=True))
+    assert report.ok is False
+    assert report.kind == "timeout"
+    assert report.protocol_version is not None
+    assert report.session_id is None
+    assert report.error is not None and "waiting for session/new" in report.error
+    assert "ACP handshake" not in report.error
+
+    assert _print_check_report(Backend("hang", hang_cmd), report) is False
+    out = capsys.readouterr().out
+    assert "waiting for session/new" in out
+    assert "check backend network, auth, or proxy" in out
+
+
 def test_alive_rejects_thread_tid_and_zombie(tmp_path: Path) -> None:
     """Linux /proc/<pid>/status 中 Tgid != pid（复用为他进程线程 TID）或僵尸态应判为已退出。"""
     pid = os.getpid()

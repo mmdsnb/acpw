@@ -44,8 +44,10 @@ async def check_command(
     report = CheckReport(cmd=cmd)
     client = SilentClient()
     cwd = os.path.abspath(cwd)
+    stage = "the ACP handshake"
 
     async def run() -> None:
+        nonlocal stage
         async with spawn_agent_process(
             lambda _c: cast(Client, client),
             *cmd,
@@ -61,12 +63,14 @@ async def check_command(
             report.init_data = init.model_dump(mode="json", by_alias=True, exclude_none=True)
             info = init.agent_info
             report.agent = f"{info.name} {info.version}".strip() if info else None
+            stage = "session/new"
             session = await conn.new_session(cwd=cwd)
             report.session_id = session.session_id
             data = dump_model(model_option(session.config_options))
             report.model_catalog = data
             report.has_model_option = data is not None
             report.model_count = len(data["options"]) if data else 0
+            stage = "session cleanup"
             report.can_delete, report.can_close = await release_session(conn, session.session_id)
 
     timeout = CHECK_TIMEOUT
@@ -78,10 +82,10 @@ async def check_command(
         report.error = f"command not found: {cmd[0]!r}"
     except TimeoutError:
         report.kind = "timeout"
-        report.error = f"timed out after {timeout:.0f}s waiting for the ACP handshake"
+        report.error = f"timed out after {timeout:.0f}s waiting for {stage}"
     except (ConnectionError, EOFError, BrokenPipeError):
         report.kind = "protocol"
-        report.error = "process exited or closed its stdio before completing the ACP handshake"
+        report.error = f"process exited or closed its stdio before completing {stage}"
     except Exception as exc:
         report.kind = "other"
         report.error = str(exc) or exc.__class__.__name__

@@ -105,9 +105,23 @@ def _print_check_report(backend: Backend, report: CheckReport, *, indent: str = 
         return True
     print(f"{indent}✗ error: {report.error}")
     if report.kind == "protocol":
-        print(f'{indent}  hint: a backend must speak ACP on stdin/stdout, e.g. "opencode acp"')
+        if report.protocol_version is None:
+            print(f'{indent}  hint: a backend must speak ACP on stdin/stdout, e.g. "opencode acp"')
+        else:
+            print(f"{indent}  hint: the backend exited or closed stdio after handshake; check its stderr/network")
     elif report.kind == "timeout":
-        print(f"{indent}  hint: the command started but never answered the ACP handshake; is it really an ACP agent?")
+        if report.protocol_version is None:
+            print(
+                f"{indent}  hint: the command started but never answered the ACP handshake; "
+                "is it really an ACP agent?"
+            )
+        elif report.session_id is None:
+            print(
+                f"{indent}  hint: handshake succeeded, but session/new did not finish in time; "
+                "check backend network, auth, or proxy"
+            )
+        else:
+            print(f"{indent}  hint: session/new succeeded, but probe session cleanup timed out")
     print(f"{indent}verdict: not usable as an ACP backend")
     return False
 
